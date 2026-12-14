@@ -7,8 +7,17 @@ use crate::log;
 
 const RATE: f64 = 16_000.0;
 
-/// Starts capturing; `send` gets each piece of 16 kHz mono audio. Capture stops when the stream is dropped.
-pub fn capture(mut send: impl FnMut(Vec<f32>) + Send + 'static) -> Result<Stream, String> {
+/// How long the input may be exact zeros before it counts as dead: a live microphone always has some noise, but a
+/// Bluetooth headset whose voice link dropped (AirPods do, seconds after a quick re-open) delivers pure zeros.
+const DEAD_AFTER: usize = RATE as usize / 2;
+
+/// Starts capturing; `send` gets each piece of 16 kHz mono audio, `dead` is called once if the input, once it has
+/// carried sound, turns to pure zeros (a link still coming up may start with zeros). Capture stops when the stream is
+/// dropped.
+pub fn capture(
+    mut send: impl FnMut(Vec<f32>) + Send + 'static,
+    dead: impl FnOnce() + Send + 'static,
+) -> Result<Stream, String> {
     let device = cpal::default_host().default_input_device().ok_or("no microphone")?;
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
     if supported.sample_format() != SampleFormat::F32 {
@@ -25,6 +34,9 @@ pub fn capture(mut send: impl FnMut(Vec<f32>) + Send + 'static) -> Result<Stream
     let channels = config.channels as usize;
     let mut down = Downsampler::new(config.sample_rate as f64 / RATE);
     let mut meter = Meter::default();
+    let mut zeros = 0;
+    let mut heard = false;
+    let mut dead = Some(dead);
     let stream = device
         .build_input_stream(
             config,
@@ -34,6 +46,18 @@ pub fn capture(mut send: impl FnMut(Vec<f32>) + Send + 'static) -> Result<Stream
                     down.push(frame.iter().sum::<f32>() / channels as f32, &mut out);
                 }
                 meter.add(&out);
+                if out.iter().all(|&x| x == 0.0) {
+                    zeros += out.len();
+                } else {
+                    zeros = 0;
+                    heard = true;
+                }
+                if heard && zeros >= DEAD_AFTER {
+                    if let Some(dead) = dead.take() {
+                        log::line("microphone: input is pure zeros, the device dropped it");
+                        dead();
+                    }
+                }
                 if !out.is_empty() {
                     send(out);
                 }

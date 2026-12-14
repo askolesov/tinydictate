@@ -31,6 +31,8 @@ enum UserEvent {
     Menu(MenuEvent),
     Engine(Update),
     RestoreClipboard(Option<String>),
+    /// The microphone opened as this number went dead.
+    MicDead(u64),
 }
 
 /// The languages one can dictate in: menu title and the model's codes.
@@ -51,6 +53,8 @@ struct App {
     toggle_key: HotKey,
     cancel_key: HotKey,
     state: State,
+    /// Counts the microphones opened, so that a dead one's late report is told from the current one's.
+    mic_number: u64,
     language: usize,
     error: Option<String>,
     overlay: Overlay,
@@ -143,6 +147,7 @@ impl App {
             toggle_key,
             cancel_key,
             state: State::Idle,
+            mic_number: 0,
             language: 0,
             error: None,
             overlay: Overlay::new(mtm),
@@ -199,6 +204,20 @@ impl App {
                 self.error = Some(e);
             }
             UserEvent::RestoreClipboard(before) => paste::restore(before),
+            UserEvent::MicDead(number) => {
+                if number == self.mic_number && matches!(self.state, State::Recording { .. }) {
+                    log::line("microphone: reopening");
+                    // The old stream goes first: the device takes a fresh start better than a second client.
+                    self.state = State::Finishing;
+                    match self.open_mic() {
+                        Ok(mic) => self.state = State::Recording { _mic: mic },
+                        Err(e) => {
+                            log::line(&format!("microphone: {e}"));
+                            self.cancel();
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -218,10 +237,7 @@ impl App {
         log::line(&format!("start, {}", LANGUAGES[self.language].1));
         let langs = LANGUAGES[self.language].1.split(',').map(str::to_owned).collect();
         let _ = self.engine.send(Command::Start(langs));
-        let engine = self.engine.clone();
-        match audio::capture(move |pcm| {
-            let _ = engine.send(Command::Audio(pcm));
-        }) {
+        match self.open_mic() {
             Ok(mic) => self.state = State::Recording { _mic: mic },
             Err(e) => {
                 log::line(&format!("microphone: {e}"));
@@ -234,6 +250,22 @@ impl App {
         self.overlay.show("Говорите…");
         let _ = self.tray.set_icon(Some(icon(true)));
         self.toggle_item.set_text("Stop dictation");
+    }
+
+    /// Opens the microphone, feeding the running dictation.
+    fn open_mic(&mut self) -> Result<cpal::Stream, String> {
+        self.mic_number += 1;
+        let number = self.mic_number;
+        let engine = self.engine.clone();
+        let proxy = self.proxy.clone();
+        audio::capture(
+            move |pcm| {
+                let _ = engine.send(Command::Audio(pcm));
+            },
+            move || {
+                let _ = proxy.send_event(UserEvent::MicDead(number));
+            },
+        )
     }
 
     fn stop(&mut self) {
