@@ -59,6 +59,9 @@ const TOO_SHORT: Duration = Duration::from_secs(1);
 const QUIET_FOR: Duration = Duration::from_secs(5 * 60);
 /// After "keep recording", the app doesn't ask again for this long.
 const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How long to wait before trying again to open a meeting track's device, and how many times to try.
+const REOPEN_AFTER: Duration = Duration::from_secs(2);
+const REOPEN_TRIES: u32 = 5;
 /// How often a meeting is checked for quiet.
 const CHECK_EVERY: Duration = Duration::from_secs(30);
 
@@ -81,6 +84,12 @@ enum UserEvent {
         session: u64,
         track: usize,
         number: u64,
+    },
+    /// Try again to open a meeting track's device that didn't open: the `attempt`th try.
+    Reopen {
+        session: u64,
+        track: usize,
+        attempt: u32,
     },
     /// Time to see whether the meeting has gone quiet.
     QuietCheck(u64),
@@ -331,7 +340,17 @@ impl App {
                     .as_ref()
                     .is_some_and(|s| s.number == session && !s.stopping && s.tracks[track].opened == number);
                 if current {
-                    self.reopen(track);
+                    log::line(&format!("track {track}: input went dead, reopening"));
+                    self.reopen(track, 1);
+                }
+            }
+            UserEvent::Reopen { session, track, attempt } => {
+                let closed = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.number == session && !s.stopping && s.tracks[track].stream.is_none());
+                if closed {
+                    self.reopen(track, attempt);
                 }
             }
             UserEvent::QuietCheck(session) => self.quiet_check(session),
@@ -464,11 +483,16 @@ impl App {
             last_speech: started,
             ask_after: started,
         });
-        for i in 0..count {
+        // What the Mac plays opens first: opening the microphone of a Bluetooth headset switches it to its call mode,
+        // and while its output settles into it, the output can't be tapped.
+        for i in (0..count).rev() {
             if let Err(e) = self.open(i) {
-                log::line(&format!("audio: {e}"));
-                self.cancel();
-                return self.notify(&format!("Can't record: {e}"));
+                log::line(&format!("track {i}: {e}"));
+                if i == 0 {
+                    self.cancel();
+                    return self.notify(&format!("Can't record: {e}"));
+                }
+                self.after(REOPEN_AFTER, UserEvent::Reopen { session: number, track: i, attempt: 1 });
             }
         }
 
@@ -517,15 +541,22 @@ impl App {
         Ok(())
     }
 
-    /// A track's device went dead mid-session: opens it again, or, if it won't open, goes on without it (a dictation
-    /// stops, and what was said is pasted).
-    fn reopen(&mut self, i: usize) {
-        log::line(&format!("track {i}: input went dead, reopening"));
-        if let Err(e) = self.open(i) {
-            log::line(&format!("track {i}: {e}"));
-            match self.session.as_ref().map(|s| s.kind) {
-                Some(Kind::Dictation) => self.stop(),
-                _ => self.overlay_message(&format!("Lost an audio source: {e}. Recording goes on with the other.")),
+    /// Opens a track's device again (the `attempt`th try). If it won't open: a dictation stops, and what was said is
+    /// pasted; a meeting tries again a little later (a headset switching modes takes a few seconds), then goes on
+    /// without the track.
+    fn reopen(&mut self, i: usize, attempt: u32) {
+        let Err(e) = self.open(i) else { return };
+        log::line(&format!("track {i}: {e} (try {attempt})"));
+        let Some(session) = self.session.as_ref() else { return };
+        let number = session.number;
+        match session.kind {
+            Kind::Dictation => self.stop(),
+            Kind::Meeting if attempt < REOPEN_TRIES => {
+                self.after(REOPEN_AFTER, UserEvent::Reopen { session: number, track: i, attempt: attempt + 1 })
+            }
+            Kind::Meeting => {
+                let speaker = session.tracks[i].speaker;
+                self.overlay_message(&format!("Lost the \"{speaker}\" track: {e}. Recording goes on with the other."))
             }
         }
     }
