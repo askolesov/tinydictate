@@ -2,6 +2,7 @@
 
 mod audio;
 mod engine;
+mod history;
 mod log;
 mod overlay;
 mod paste;
@@ -61,6 +62,7 @@ struct App {
     tray: TrayIcon,
     toggle_item: MenuItem,
     language_items: Vec<CheckMenuItem>,
+    recordings_item: MenuItem,
     quit_item: MenuItem,
 }
 
@@ -122,6 +124,7 @@ impl App {
             MenuItem::new("Start dictation", true, Some(Accelerator::new(Modifiers::META | Modifiers::SHIFT, Code::KeyS)));
         let language_items: Vec<CheckMenuItem> =
             LANGUAGES.iter().enumerate().map(|(i, (title, _))| CheckMenuItem::new(*title, true, i == 0, None)).collect();
+        let recordings_item = MenuItem::new("Open recordings folder", true, None);
         let quit_item = MenuItem::new("Quit tinydictate", true, None);
         let menu = Menu::new();
         menu.append(&toggle_item).unwrap();
@@ -130,6 +133,7 @@ impl App {
             menu.append(item).unwrap();
         }
         menu.append(&PredefinedMenuItem::separator()).unwrap();
+        menu.append(&recordings_item).unwrap();
         menu.append(&quit_item).unwrap();
 
         let tray = TrayIconBuilder::new()
@@ -154,6 +158,7 @@ impl App {
             tray,
             toggle_item,
             language_items,
+            recordings_item,
             quit_item,
         }
     }
@@ -171,6 +176,10 @@ impl App {
             UserEvent::Menu(e) => {
                 if e.id == self.toggle_item.id() {
                     self.toggle();
+                } else if e.id == self.recordings_item.id() {
+                    let dir = history::dir();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("open").arg(dir).spawn();
                 } else if e.id == self.quit_item.id() {
                     *control_flow = ControlFlow::Exit;
                 } else if let Some(i) = self.language_items.iter().position(|item| item.id() == &e.id) {

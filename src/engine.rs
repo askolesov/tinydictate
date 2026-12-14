@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use tinyasr::{Event, Files, Models, Options, Session, Word};
 
+use crate::history::Recording;
 use crate::log;
 
 /// What the app asks of the recognizer.
@@ -52,9 +53,12 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
                 let mut session = Session::new(&models, &langs, opt);
                 let mut text = Transcript::default();
                 let mut shown = String::new();
+                let mut saved = saving(Recording::start());
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         Command::Audio(pcm) => {
+                            // Saved before it is recognized, so a crash in recognition keeps it.
+                            saved = saved.and_then(|mut r| saving(r.add_audio(&pcm).map(|_| r)));
                             let t = Instant::now();
                             text.apply(session.push(&pcm));
                             let took = t.elapsed();
@@ -63,17 +67,27 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
                             }
                             let now = text.so_far();
                             if now != shown {
-                                log::line(&format!("text: {} chars", now.chars().count()));
+                                saved = saved.and_then(|r| saving(r.save_text(&now).map(|_| r)));
                                 report(Update::Text(now.clone()));
                                 shown = now;
                             }
                         }
                         Command::Stop => {
                             text.apply(session.finish());
-                            report(Update::Final(text.last()));
+                            let last = text.last();
+                            if let Some(r) = saved.take() {
+                                saving(r.save_text(&last).and_then(|_| r.finish()));
+                            }
+                            report(Update::Final(last));
                             break;
                         }
-                        Command::Cancel => break,
+                        // A dropped dictation is still saved as far as it went: Esc may have been pressed by mistake.
+                        Command::Cancel => {
+                            if let Some(r) = saved.take() {
+                                saving(r.finish());
+                            }
+                            break;
+                        }
                         Command::Start(_) => {}
                     }
                 }
@@ -81,6 +95,11 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
         })
         .expect("start the recognizer thread");
     tx
+}
+
+/// Keeps saving while it works; the first failure is logged and the dictation goes on unsaved.
+fn saving<T>(result: std::io::Result<T>) -> Option<T> {
+    result.map_err(|e| log::line(&format!("saving the dictation: {e}"))).ok()
 }
 
 fn load(dir: &Path) -> Result<Models, String> {
