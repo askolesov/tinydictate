@@ -92,3 +92,14 @@ impl Overlay {
         self.panel.orderOut(None);
     }
 }
+
+/// Asks a yes/no question in a dialog, brought to the front; returns whether the first button (`yes`) was chosen.
+pub fn ask(mtm: MainThreadMarker, question: &str, detail: &str, yes: &str, no: &str) -> bool {
+    let alert = objc2_app_kit::NSAlert::new(mtm);
+    alert.setMessageText(&NSString::from_str(question));
+    alert.setInformativeText(&NSString::from_str(detail));
+    alert.addButtonWithTitle(&NSString::from_str(yes));
+    alert.addButtonWithTitle(&NSString::from_str(no));
+    objc2_app_kit::NSApplication::sharedApplication(mtm).activate();
+    alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn
+}

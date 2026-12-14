@@ -1,38 +1,99 @@
-//! The microphone: captures the default input and hands it on as 16 kHz mono.
+//! Audio in: the microphone, or what the Mac plays (the other side of a call), as 16 kHz mono on a track's timeline.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 
 use crate::log;
 
-/// The sample rate of everything after the microphone: what tinyasr takes and the recordings keep.
+/// The sample rate of everything after capture: what tinyasr takes and the recordings keep.
 pub const SAMPLE_RATE: u32 = 16_000;
 
-/// How long the input may be exact zeros before it counts as dead: a live microphone always has some noise, but a
-/// Bluetooth headset whose voice link dropped (AirPods do, seconds after a quick re-open) delivers pure zeros.
+/// How long the microphone's input may be exact zeros before it counts as dead: a live microphone always has some
+/// noise, but a Bluetooth headset whose voice link dropped (AirPods do, seconds after a quick re-open) delivers pure
+/// zeros. Not for what the Mac plays: that is pure zeros whenever nothing plays.
 const DEAD_AFTER: usize = SAMPLE_RATE as usize / 2;
+/// How far audio may arrive behind the clock before the gap counts as lost audio, filled with silence.
+const LATE_BY: u64 = SAMPLE_RATE as u64 / 4;
 
-/// Starts capturing; `send` gets each piece of 16 kHz mono audio. `dead` is called if the device reports an error, or
-/// if the input, once it has carried sound, turns to pure zeros (a link still coming up may start with zeros); it may
-/// be called more than once. Capture stops when the stream is dropped.
+/// Where audio comes from.
+#[derive(Clone, Copy)]
+pub enum Source {
+    Microphone,
+    /// Everything the Mac plays, through a Core Audio process tap (macOS 14.2+; asks for "system audio" access).
+    System,
+}
+
+/// A track's place in time: how many samples it holds against the time since it started. Audio lost on the way (a
+/// device dropped and reopened) is made up with silence, so a track stays in step with the clock, and two tracks of a
+/// meeting with each other.
+pub struct Timeline {
+    start: Instant,
+    samples: AtomicU64,
+}
+
+impl Timeline {
+    pub fn new(start: Instant) -> Arc<Timeline> {
+        Arc::new(Timeline { start, samples: AtomicU64::new(0) })
+    }
+
+    /// The silence to put before `n` samples that arrive now: the gap since the last ones, if it is more than lateness.
+    fn gap_before(&self, n: usize) -> usize {
+        let due = (self.start.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as u64;
+        let have = self.samples.load(Ordering::Relaxed) + n as u64;
+        let gap = due.saturating_sub(have);
+        if gap > LATE_BY { gap as usize } else { 0 }
+    }
+
+    fn add(&self, n: usize) {
+        self.samples.fetch_add(n as u64, Ordering::Relaxed);
+    }
+}
+
+/// Starts capturing from `source`; `send` gets each piece of 16 kHz mono audio, gaps filled in on `timeline`. `dead`
+/// is called if the device reports an error, or if the microphone's input, once it has carried sound, turns to pure
+/// zeros (a link still coming up may start with zeros); it may be called more than once. Capture stops when the
+/// stream is dropped.
 pub fn capture(
+    source: Source,
+    timeline: Arc<Timeline>,
     mut send: impl FnMut(Vec<f32>) + Send + 'static,
     dead: impl Fn() + Clone + Send + 'static,
 ) -> Result<Stream, String> {
-    let device = cpal::default_host().default_input_device().ok_or("no microphone")?;
-    let supported = device.default_input_config().map_err(|e| e.to_string())?;
+    let host = cpal::default_host();
+    let (device, supported) = match source {
+        Source::Microphone => {
+            let device = host.default_input_device().ok_or("no microphone")?;
+            let config = device.default_input_config().map_err(|e| e.to_string())?;
+            (device, config)
+        }
+        // An input stream on an output device is cpal's loopback: a process tap on everything the Mac plays.
+        Source::System => {
+            let device = host.default_output_device().ok_or("no audio output")?;
+            let config = device.default_output_config().map_err(|e| e.to_string())?;
+            (device, config)
+        }
+    };
     if supported.sample_format() != SampleFormat::F32 {
         return Err(format!("unsupported sample format {:?}", supported.sample_format()));
     }
     let config = supported.config();
     log::line(&format!(
-        "microphone: {}, {} Hz, {} ch",
+        "{}: {}, {} Hz, {} ch",
+        match source {
+            Source::Microphone => "microphone",
+            Source::System => "system audio",
+        },
         device.description().map(|d| d.name().to_owned()).unwrap_or_default(),
         config.sample_rate,
         config.channels,
     ));
     let channels = config.channels as usize;
     let mut down = Downsampler::new(config.sample_rate as f64 / SAMPLE_RATE as f64);
+    let watch_zeros = matches!(source, Source::Microphone);
     let mut zeros = 0;
     let mut heard = false;
     let on_error = dead.clone();
@@ -45,22 +106,30 @@ pub fn capture(
                 for frame in data.chunks_exact(channels) {
                     down.push(frame.iter().sum::<f32>() / channels as f32, &mut out);
                 }
-                if out.iter().all(|&x| x == 0.0) {
-                    zeros += out.len();
-                } else {
-                    zeros = 0;
-                    heard = true;
+                if out.is_empty() {
+                    return;
                 }
-                if heard && zeros >= DEAD_AFTER {
-                    heard = false; // once per stretch of zeros
-                    dead();
+                if watch_zeros {
+                    if out.iter().all(|&x| x == 0.0) {
+                        zeros += out.len();
+                    } else {
+                        zeros = 0;
+                        heard = true;
+                    }
+                    if heard && zeros >= DEAD_AFTER {
+                        heard = false; // once per stretch of zeros
+                        dead();
+                    }
                 }
-                if !out.is_empty() {
-                    send(out);
+                let gap = timeline.gap_before(out.len());
+                if gap > 0 {
+                    send(vec![0.0; gap]);
                 }
+                timeline.add(gap + out.len());
+                send(out);
             },
             move |e| {
-                log::line(&format!("microphone error: {e}"));
+                log::line(&format!("audio error: {e}"));
                 on_error();
             },
             None,
@@ -111,5 +180,13 @@ mod tests {
             assert!(out.len().abs_diff(SAMPLE_RATE as usize) <= 1, "{rate}: {}", out.len());
             assert!(out.iter().all(|&x| (x - 0.5).abs() < 1e-6));
         }
+    }
+
+    #[test]
+    fn timeline_fills_only_real_gaps() {
+        let timeline = Timeline::new(Instant::now() - std::time::Duration::from_secs(2));
+        assert!(timeline.gap_before(1000).abs_diff(32_000 - 1000) < 200);
+        timeline.add(32_000);
+        assert_eq!(timeline.gap_before(1000), 0);
     }
 }

@@ -1,15 +1,23 @@
-//! tinydictate: dictation in the menu bar. ⌘⇧S starts and stops it, Esc drops it; the text is pasted where the cursor is.
+//! tinydictate: dictation and meeting recording in the menu bar, recognized on this Mac.
+//!
+//! - A dictation (⌘⇧S to start and stop, Esc to drop) records the microphone; its text is pasted where the cursor is.
+//! - A meeting (⌘⇧M) records the microphone ("Me") and what the Mac plays ("Them") as two tracks; at the end both are
+//!   recognized again with full context and merged into one transcript in `~/.tinydictate/meetings/<date time>/`.
 
 mod audio;
-mod engine;
+mod files;
 mod log;
 mod overlay;
 mod paste;
-mod recordings;
+mod recognizer;
+mod transcript;
+mod wav;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
-use std::time::Duration;
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -17,20 +25,26 @@ use objc2::MainThreadMarker;
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
+use tinyasr::Models;
 use tray_icon::menu::accelerator::Accelerator;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-use engine::{Command, Update};
+use audio::{Source, Timeline};
+use files::Saved;
 use overlay::Overlay;
-use recordings::{Save, Saved};
+use recognizer::{Command, Update};
+use transcript::Transcript;
+use wav::Wav;
 
-/// The shortcut that starts and stops a dictation: ⌘⇧S.
-const TOGGLE_MODIFIERS: Modifiers = Modifiers::META.union(Modifiers::SHIFT);
-const TOGGLE_KEY: Code = Code::KeyS;
+const MODIFIERS: Modifiers = Modifiers::META.union(Modifiers::SHIFT);
+/// ⌘⇧S starts and stops a dictation.
+const DICTATION_KEY: Code = Code::KeyS;
+/// ⌘⇧M starts and stops a meeting recording.
+const MEETING_KEY: Code = Code::KeyM;
 /// The languages one can dictate in: menu title and the model's codes.
 const LANGUAGES: [(&str, &[&str]); 3] =
-    [("Русский", &["ru"]), ("English", &["en"]), ("Русский + English", &["ru", "en"])];
+    [("Russian", &["ru"]), ("English", &["en"]), ("Russian + English", &["ru", "en"])];
 /// How long the pasted text stays on the clipboard before the old content comes back.
 const RESTORE_AFTER: Duration = Duration::from_millis(500);
 /// How long a message stays on screen.
@@ -39,62 +53,115 @@ const NOTICE_FOR: Duration = Duration::from_secs(5);
 const RECENT: usize = 10;
 /// How much of a past dictation its menu item shows.
 const PREVIEW_CHARS: usize = 50;
+/// A dictation shorter than this with no text is a mis-pressed key: not kept.
+const TOO_SHORT: Duration = Duration::from_secs(1);
+/// A meeting with no word recognized on any track for this long has probably ended: the app asks whether to stop.
+const QUIET_FOR: Duration = Duration::from_secs(5 * 60);
+/// After "keep recording", the app doesn't ask again for this long.
+const ASK_AGAIN_AFTER: Duration = Duration::from_secs(10 * 60);
+/// How often a meeting is checked for quiet.
+const CHECK_EVERY: Duration = Duration::from_secs(30);
 
 enum UserEvent {
     HotKey(GlobalHotKeyEvent),
     Menu(MenuEvent),
-    Engine(Update),
-    /// The dictation of this number can't be saved, and why.
-    SaveFailed(u64, String),
+    /// A track's recognizer reports, about the session of this number.
+    Recognized {
+        session: u64,
+        track: usize,
+        update: Update,
+    },
+    /// A track's audio can't be saved.
+    SaveFailed {
+        session: u64,
+        error: String,
+    },
+    /// The device opened as `number` on this track went dead.
+    DeviceDead {
+        session: u64,
+        track: usize,
+        number: u64,
+    },
+    /// Time to see whether the meeting has gone quiet.
+    QuietCheck(u64),
+    /// A meeting's transcript is final: its folder, or why not.
+    MeetingDone(Result<PathBuf, String>),
     RestoreClipboard,
-    /// The microphone opened as this number went dead.
-    MicDead(u64),
     /// The message shown as this number has had its time.
     HideNotice(u64),
 }
 
-enum State {
-    Idle,
-    /// The microphone runs while its stream is held.
-    Listening {
-        _mic: cpal::Stream,
-    },
-    /// Stopped; waiting for the recognizer's final text.
-    Finishing,
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Dictation,
+    Meeting,
+}
+
+/// One audio source of a session, recorded and recognized.
+struct Track {
+    speaker: &'static str,
+    source: Source,
+    timeline: Arc<Timeline>,
+    /// The device runs while its stream is held; `None` once the session stops.
+    stream: Option<cpal::Stream>,
+    /// Counts the streams opened, so that a dead one's late report is told from the current one's.
+    opened: u64,
+    recognizer: Sender<Command>,
+    wav: Sender<Wav>,
+    wav_thread: Option<JoinHandle<()>>,
+    wav_path: PathBuf,
+    text: Transcript,
+    /// The recognizer has reported its end.
+    done: bool,
+}
+
+/// A running dictation or meeting.
+struct Session {
+    number: u64,
+    kind: Kind,
+    /// `2026-12-14 18-05-49`, its files' name.
+    name: String,
+    /// `14.12 18:05`, for the menu.
+    when: String,
+    started: Instant,
+    /// A dictation's text file, or a meeting's transcript.
+    text_path: PathBuf,
+    tracks: Vec<Track>,
+    /// Stopped by the person; waiting for the recognizers' last words.
+    stopping: bool,
+    /// Why the audio isn't being saved, if it isn't: the panel says so.
+    unsaved: Option<String>,
+    /// The panel shows the live text (always for a dictation; for a meeting, as the menu says).
+    show_live: bool,
+    last_speech: Instant,
+    /// Not to ask "has the meeting ended?" before this.
+    ask_after: Instant,
 }
 
 struct App {
+    mtm: MainThreadMarker,
     proxy: EventLoopProxy<UserEvent>,
-    engine: Sender<Command>,
-    saver: Sender<Save>,
-    /// The recordings thread, waited for on quit so the last second of audio reaches the disk.
-    saver_thread: Option<std::thread::JoinHandle<()>>,
+    models: Result<Arc<Models>, String>,
     hotkeys: GlobalHotKeyManager,
-    toggle_key: HotKey,
+    dictation_key: HotKey,
+    meeting_key: HotKey,
     cancel_key: HotKey,
-    state: State,
-    /// Counts the dictations: a late report about an ended one is told from the running one's by it.
-    dictation: u64,
-    /// When the running dictation started, as `14.12 18:05`, for the menu.
-    started: String,
-    /// Counts the microphones opened, so that a dead one's late report is told from the current one's.
-    mic_number: u64,
+    session: Option<Session>,
+    sessions: u64,
+    language: usize,
     /// Counts the messages shown, so that an old one's timer doesn't hide a newer one.
     notice_number: u64,
-    language: usize,
-    /// Why no dictation can run, if the models didn't load.
-    unavailable: Option<String>,
-    /// The running dictation's text so far.
-    text: String,
-    /// Set when the running dictation can't be saved: the panel says so.
-    unsaved: Option<String>,
     /// What the clipboard held before the last paste, until it is put back.
     clipboard: Option<paste::Before>,
     recent: Vec<Saved>,
     recent_ids: Vec<MenuId>,
     overlay: Overlay,
     tray: TrayIcon,
-    toggle_item: MenuItem,
+    dictation_item: MenuItem,
+    meeting_item: MenuItem,
+    live_item: CheckMenuItem,
+    /// Whether to ask "has the meeting ended?"; read at each check, so it can be turned off mid-meeting.
+    ask_item: CheckMenuItem,
     language_items: Vec<CheckMenuItem>,
     recent_menu: Submenu,
     folder_item: MenuItem,
@@ -112,26 +179,24 @@ fn main() {
         let _ = p.send_event(UserEvent::HotKey(e));
     }));
     let p = proxy.clone();
-    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |e| {
+    MenuEvent::set_event_handler(Some(Arc::new(move |e| {
         let _ = p.send_event(UserEvent::Menu(e));
     })));
-    let p = proxy.clone();
-    let engine = engine::spawn(&models_dir(), move |u| {
-        let _ = p.send_event(UserEvent::Engine(u));
-    });
-    let p = proxy.clone();
-    let (saver, saver_thread) = recordings::spawn(move |dictation, e| {
-        let _ = p.send_event(UserEvent::SaveFailed(dictation, e));
-    });
-    let mut saver_thread = Some(saver_thread);
+    let models = recognizer::load(&models_dir());
+    if let Err(e) = &models {
+        log::line(&format!("models: {e}"));
+    }
 
+    let mut models = Some(models);
     let mut app = None;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             // The menu bar item can only be made once the app is running.
             Event::NewEvents(StartCause::Init) => {
-                app = Some(App::new(proxy.clone(), engine.clone(), saver.clone(), saver_thread.take()))
+                if let Some(models) = models.take() {
+                    app = Some(App::new(proxy.clone(), models));
+                }
             }
             Event::UserEvent(e) => {
                 if let Some(app) = app.as_mut() {
@@ -154,31 +219,36 @@ fn models_dir() -> PathBuf {
 }
 
 impl App {
-    fn new(
-        proxy: EventLoopProxy<UserEvent>,
-        engine: Sender<Command>,
-        saver: Sender<Save>,
-        saver_thread: Option<std::thread::JoinHandle<()>>,
-    ) -> App {
+    fn new(proxy: EventLoopProxy<UserEvent>, models: Result<Arc<Models>, String>) -> App {
         let mtm = MainThreadMarker::new().expect("on the main thread");
-        let toggle_key = HotKey::new(Some(TOGGLE_MODIFIERS), TOGGLE_KEY);
+        let dictation_key = HotKey::new(Some(MODIFIERS), DICTATION_KEY);
+        let meeting_key = HotKey::new(Some(MODIFIERS), MEETING_KEY);
         let cancel_key = HotKey::new(None, Code::Escape);
         let hotkeys = GlobalHotKeyManager::new().expect("global hotkeys");
-        if let Err(e) = hotkeys.register(toggle_key) {
-            log::line(&format!("toggle hotkey: {e}"));
+        for key in [dictation_key, meeting_key] {
+            if let Err(e) = hotkeys.register(key) {
+                log::line(&format!("hotkey: {e}"));
+            }
         }
 
-        let toggle_item = MenuItem::new("Начать диктовку", true, Some(Accelerator::new(TOGGLE_MODIFIERS, TOGGLE_KEY)));
+        let dictation_item = MenuItem::new("Start dictation", true, Some(Accelerator::new(MODIFIERS, DICTATION_KEY)));
+        let meeting_item =
+            MenuItem::new("Start meeting recording", true, Some(Accelerator::new(MODIFIERS, MEETING_KEY)));
+        let live_item = CheckMenuItem::new("Show live text in meetings", true, true, None);
+        let ask_item = CheckMenuItem::new("Ask to stop when a meeting goes quiet", true, true, None);
         let language_items: Vec<CheckMenuItem> = LANGUAGES
             .iter()
             .enumerate()
             .map(|(i, (title, _))| CheckMenuItem::new(*title, true, i == 0, None))
             .collect();
-        let recent_menu = Submenu::new("Последние диктовки", true);
-        let folder_item = MenuItem::new("Открыть папку записей", true, None);
-        let quit_item = MenuItem::new("Выйти", true, None);
+        let recent_menu = Submenu::new("Recent dictations", true);
+        let folder_item = MenuItem::new("Open recordings folder", true, None);
+        let quit_item = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
-        menu.append(&toggle_item).expect("menu");
+        menu.append(&dictation_item).expect("menu");
+        menu.append(&meeting_item).expect("menu");
+        menu.append(&live_item).expect("menu");
+        menu.append(&ask_item).expect("menu");
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
         for item in &language_items {
             menu.append(item).expect("menu");
@@ -192,7 +262,7 @@ impl App {
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
             .with_icon_templated(icon(false))
-            .with_tooltip("tinydictate — ⌘⇧S")
+            .with_tooltip("tinydictate: ⌘⇧S dictation, ⌘⇧M meeting")
             .build()
             .expect("menu bar item");
 
@@ -200,28 +270,26 @@ impl App {
             log::line("no Accessibility access yet: the text will be left on the clipboard");
         }
         let mut app = App {
+            mtm,
             proxy,
-            engine,
-            saver,
-            saver_thread,
+            models,
             hotkeys,
-            toggle_key,
+            dictation_key,
+            meeting_key,
             cancel_key,
-            state: State::Idle,
-            dictation: 0,
-            started: String::new(),
-            mic_number: 0,
-            notice_number: 0,
+            session: None,
+            sessions: 0,
             language: 0,
-            unavailable: None,
-            text: String::new(),
-            unsaved: None,
+            notice_number: 0,
             clipboard: None,
-            recent: recordings::recent(RECENT),
+            recent: files::recent_dictations(RECENT),
             recent_ids: Vec::new(),
             overlay: Overlay::new(mtm),
             tray,
-            toggle_item,
+            dictation_item,
+            meeting_item,
+            live_item,
+            ask_item,
             language_items,
             recent_menu,
             folder_item,
@@ -234,71 +302,53 @@ impl App {
     fn handle(&mut self, event: UserEvent, control_flow: &mut ControlFlow) {
         match event {
             UserEvent::HotKey(e) if e.state == HotKeyState::Pressed => {
-                if e.id == self.toggle_key.id() {
-                    self.toggle();
+                if e.id == self.dictation_key.id() {
+                    self.toggle(Kind::Dictation);
+                } else if e.id == self.meeting_key.id() {
+                    self.toggle(Kind::Meeting);
                 } else if e.id == self.cancel_key.id() {
                     self.cancel();
                 }
             }
             UserEvent::HotKey(_) => {}
             UserEvent::Menu(e) => self.menu(e.id, control_flow),
-            UserEvent::Engine(Update::Text(dictation, text)) => {
-                if self.is_running(dictation) {
-                    let _ = self.saver.send(Save::Text(text.clone()));
-                    self.text = text;
-                    self.show_text();
+            UserEvent::Recognized { session, track, update } => {
+                if self.session.as_ref().is_some_and(|s| s.number == session) {
+                    self.recognized(track, update);
                 }
             }
-            UserEvent::Engine(Update::Final(dictation, text)) => {
-                if self.is_running(dictation) && matches!(self.state, State::Finishing) {
-                    log::line(&format!("final: {} chars", text.chars().count()));
-                    let _ = self.saver.send(Save::Text(text.clone()));
-                    self.text = text.clone();
-                    self.end_dictation();
-                    if !text.is_empty() {
-                        self.paste(&text);
-                    }
-                }
-            }
-            UserEvent::Engine(Update::Unavailable(e)) => {
-                log::line(&format!("recognizer: {e}"));
-                self.unavailable = Some(e);
-            }
-            UserEvent::Engine(Update::Failed(dictation)) => {
-                if self.is_running(dictation) {
-                    self.end_dictation();
-                    self.notify("Распознавание сломалось. Запись и текст сохранены: меню → «Последние диктовки».");
-                }
-            }
-            UserEvent::SaveFailed(dictation, e) => {
-                if self.is_running(dictation) {
-                    self.unsaved = Some(e);
-                    self.show_text();
+            UserEvent::SaveFailed { session, error } => {
+                if let Some(s) = self.session.as_mut().filter(|s| s.number == session) {
+                    s.unsaved = Some(error);
+                    self.show_live();
                 } else {
-                    self.notify(&format!("Последняя диктовка не сохранилась до конца: {e}"));
+                    self.notify(&format!("The last recording wasn't saved completely: {error}"));
                 }
             }
+            UserEvent::DeviceDead { session, track, number } => {
+                let current = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.number == session && !s.stopping && s.tracks[track].opened == number);
+                if current {
+                    self.reopen(track);
+                }
+            }
+            UserEvent::QuietCheck(session) => self.quiet_check(session),
+            UserEvent::MeetingDone(result) => match result {
+                Ok(dir) => {
+                    log::line(&format!("meeting transcript ready: {}", dir.display()));
+                    self.notify("Meeting transcript ready.");
+                }
+                Err(e) => self.notify(&format!("Meeting transcript: {e}. The live transcript is kept.")),
+            },
             UserEvent::RestoreClipboard => {
                 if let Some(before) = self.clipboard.take() {
                     paste::restore(before);
                 }
             }
-            UserEvent::MicDead(number) => {
-                if number == self.mic_number && matches!(self.state, State::Listening { .. }) {
-                    log::line("microphone: input went dead, reopening");
-                    // The old stream goes first: the device takes a fresh start better than a second client.
-                    self.state = State::Finishing;
-                    match self.open_mic() {
-                        Ok(mic) => self.state = State::Listening { _mic: mic },
-                        Err(e) => {
-                            log::line(&format!("microphone: {e}"));
-                            self.stop(); // what was said is still pasted
-                        }
-                    }
-                }
-            }
             UserEvent::HideNotice(number) => {
-                if number == self.notice_number && matches!(self.state, State::Idle) {
+                if number == self.notice_number && self.session.is_none() {
                     self.overlay.hide();
                 }
             }
@@ -306,10 +356,12 @@ impl App {
     }
 
     fn menu(&mut self, id: MenuId, control_flow: &mut ControlFlow) {
-        if id == *self.toggle_item.id() {
-            self.toggle();
+        if id == *self.dictation_item.id() {
+            self.toggle(Kind::Dictation);
+        } else if id == *self.meeting_item.id() {
+            self.toggle(Kind::Meeting);
         } else if id == *self.folder_item.id() {
-            let dir = recordings::dir();
+            let dir = files::root();
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::process::Command::new("open").arg(dir).spawn();
         } else if id == *self.quit_item.id() {
@@ -323,131 +375,393 @@ impl App {
         } else if let Some(i) = self.recent_ids.iter().position(|item| item == &id) {
             paste::copy(&self.recent[i].text);
         }
+        // `live_item` and `ask_item` check themselves; they are read when they matter.
     }
 
-    fn toggle(&mut self) {
-        match self.state {
-            State::Idle => self.start(),
-            State::Listening { .. } => self.stop(),
-            State::Finishing => {}
+    /// A kind's hotkey: starts one when nothing runs, stops the running one if it is of that kind.
+    fn toggle(&mut self, kind: Kind) {
+        match &self.session {
+            None => self.start(kind),
+            Some(s) if s.kind == kind && !s.stopping => self.stop(),
+            Some(s) if s.kind != kind => {
+                let msg = match s.kind {
+                    Kind::Dictation => "A dictation is running.",
+                    Kind::Meeting => "A meeting is being recorded.",
+                };
+                self.overlay_message(msg);
+            }
+            Some(_) => {} // already stopping
         }
     }
 
-    fn start(&mut self) {
-        if let Some(e) = &self.unavailable {
-            let msg = format!("Модель не загрузилась: {e}");
-            return self.notify(&msg);
-        }
-        log::line(&format!("start, {:?}", LANGUAGES[self.language].1));
-        self.dictation += 1;
-        let langs = LANGUAGES[self.language].1.to_vec();
-        if self.engine.send(Command::Start { dictation: self.dictation, langs }).is_err() {
-            return self.notify("Распознаватель остановился. Перезапустите tinydictate.");
-        }
-        let _ = self.saver.send(Save::Start(self.dictation));
+    fn start(&mut self, kind: Kind) {
+        let models = match &self.models {
+            Ok(m) => m.clone(),
+            Err(e) => return self.notify(&format!("The model didn't load: {e}")),
+        };
         let t = log::local_time();
-        self.started = format!("{:02}.{:02} {:02}:{:02}", t.day, t.month, t.hour, t.minute);
-        self.text.clear();
-        self.unsaved = None;
-        match self.open_mic() {
-            Ok(mic) => self.state = State::Listening { _mic: mic },
-            Err(e) => {
-                log::line(&format!("microphone: {e}"));
-                let _ = self.engine.send(Command::Cancel);
-                let _ = self.saver.send(Save::Finish);
-                return self.notify(&format!("Микрофон: {e}"));
+        let name = t.file_name();
+        let (text_path, tracks) = match kind {
+            Kind::Dictation => match files::new_dictation(&name) {
+                Ok(base) => (base.with_extension("txt"), vec![("Me", Source::Microphone, base.with_extension("wav"))]),
+                Err(e) => return self.notify(&format!("Can't save the dictation: {e}")),
+            },
+            Kind::Meeting => match files::new_meeting(&name) {
+                Ok(dir) => (
+                    dir.join("transcript.md"),
+                    vec![
+                        ("Me", Source::Microphone, dir.join("me.wav")),
+                        ("Them", Source::System, dir.join("them.wav")),
+                    ],
+                ),
+                Err(e) => return self.notify(&format!("Can't save the meeting: {e}")),
+            },
+        };
+        self.sessions += 1;
+        let number = self.sessions;
+        let langs = LANGUAGES[self.language].1;
+        log::line(&format!("start {}, {langs:?}", if kind == Kind::Meeting { "meeting" } else { "dictation" }));
+        let started = Instant::now();
+        let tracks = tracks
+            .into_iter()
+            .enumerate()
+            .map(|(i, (speaker, source, wav_path))| {
+                let p = self.proxy.clone();
+                let recognizer = recognizer::live(models.clone(), langs, kind == Kind::Meeting, move |update| {
+                    let _ = p.send_event(UserEvent::Recognized { session: number, track: i, update });
+                });
+                let p = self.proxy.clone();
+                let (wav, wav_thread) = wav::spawn(wav_path.clone(), move |error| {
+                    let _ = p.send_event(UserEvent::SaveFailed { session: number, error });
+                });
+                Track {
+                    speaker,
+                    source,
+                    timeline: Timeline::new(started),
+                    stream: None,
+                    opened: 0,
+                    recognizer,
+                    wav,
+                    wav_thread: Some(wav_thread),
+                    wav_path,
+                    text: Transcript::default(),
+                    done: false,
+                }
+            })
+            .collect::<Vec<_>>();
+        let count = tracks.len();
+        self.session = Some(Session {
+            number,
+            kind,
+            name,
+            when: format!("{:02}.{:02} {:02}:{:02}", t.day, t.month, t.hour, t.minute),
+            started,
+            text_path,
+            tracks,
+            stopping: false,
+            unsaved: None,
+            show_live: kind == Kind::Dictation || self.live_item.is_checked(),
+            last_speech: started,
+            ask_after: started,
+        });
+        for i in 0..count {
+            if let Err(e) = self.open(i) {
+                log::line(&format!("audio: {e}"));
+                self.cancel();
+                return self.notify(&format!("Can't record: {e}"));
             }
         }
-        if let Err(e) = self.hotkeys.register(self.cancel_key) {
-            log::line(&format!("Esc hotkey: {e}"));
+
+        match kind {
+            Kind::Dictation => {
+                if let Err(e) = self.hotkeys.register(self.cancel_key) {
+                    log::line(&format!("Esc hotkey: {e}"));
+                }
+                self.overlay.show("Listening…");
+                self.dictation_item.set_text("Stop dictation");
+                self.meeting_item.set_enabled(false);
+            }
+            Kind::Meeting => {
+                self.after(CHECK_EVERY, UserEvent::QuietCheck(number));
+                self.overlay_message("Recording the meeting…");
+                self.meeting_item.set_text("Stop meeting recording");
+                self.dictation_item.set_enabled(false);
+            }
         }
-        self.overlay.show("Говорите…");
         let _ = self.tray.set_icon(Some(icon(true)));
-        self.toggle_item.set_text("Остановить диктовку");
     }
 
-    /// Opens the microphone, feeding both the recordings (first, so the disk keeps pace) and the recognizer.
-    fn open_mic(&mut self) -> Result<cpal::Stream, String> {
-        self.mic_number += 1;
-        let number = self.mic_number;
-        let engine = self.engine.clone();
-        let saver = self.saver.clone();
+    /// Opens a track's device, feeding its recording (first, so the disk keeps pace) and its recognizer.
+    fn open(&mut self, i: usize) -> Result<(), String> {
+        let Some(session) = self.session.as_mut() else { return Ok(()) };
+        let number = session.number;
+        let track = &mut session.tracks[i];
+        track.stream = None; // the old one goes first: a device takes a fresh start better than a second client
+        track.opened += 1;
+        let opened = track.opened;
+        let wav = track.wav.clone();
+        let recognizer = track.recognizer.clone();
         let proxy = self.proxy.clone();
-        audio::capture(
+        let stream = audio::capture(
+            track.source,
+            track.timeline.clone(),
             move |pcm| {
-                let _ = saver.send(Save::Audio(pcm.clone()));
-                let _ = engine.send(Command::Audio(pcm));
+                let _ = wav.send(Wav::Audio(pcm.clone()));
+                let _ = recognizer.send(Command::Audio(pcm));
             },
             move || {
-                let _ = proxy.send_event(UserEvent::MicDead(number));
+                let _ = proxy.send_event(UserEvent::DeviceDead { session: number, track: i, number: opened });
             },
-        )
+        )?;
+        track.stream = Some(stream);
+        Ok(())
+    }
+
+    /// A track's device went dead mid-session: opens it again, or, if it won't open, goes on without it (a dictation
+    /// stops, and what was said is pasted).
+    fn reopen(&mut self, i: usize) {
+        log::line(&format!("track {i}: input went dead, reopening"));
+        if let Err(e) = self.open(i) {
+            log::line(&format!("track {i}: {e}"));
+            match self.session.as_ref().map(|s| s.kind) {
+                Some(Kind::Dictation) => self.stop(),
+                _ => self.overlay_message(&format!("Lost an audio source: {e}. Recording goes on with the other.")),
+            }
+        }
+    }
+
+    fn recognized(&mut self, i: usize, update: Update) {
+        let Some(session) = self.session.as_mut() else { return };
+        match update {
+            Update::Events(events) => {
+                let track = &mut session.tracks[i];
+                let committed = track.text.committed.len();
+                if track.text.apply(events) {
+                    session.last_speech = Instant::now();
+                }
+                let changed = session.tracks[i].text.committed.len() != committed;
+                // A dictation's text is saved as it grows; a meeting's live transcript as words become final.
+                let saved = match session.kind {
+                    Kind::Dictation => files::write_text(&session.text_path, &session.tracks[0].text.so_far()),
+                    Kind::Meeting if changed => {
+                        files::write_text(&session.text_path, &meeting_markdown(session, &live_body(session)))
+                    }
+                    Kind::Meeting => Ok(()),
+                };
+                if let Err(e) = saved {
+                    log::line(&format!("saving the text: {e}"));
+                }
+                self.show_live();
+            }
+            Update::Finished(events) => {
+                session.tracks[i].text.apply(events);
+                session.tracks[i].done = true;
+                self.finish_if_done();
+            }
+            Update::Failed => {
+                session.tracks[i].done = true;
+                let stopping = session.stopping;
+                log::line(&format!("track {i}: recognition failed"));
+                if !stopping {
+                    self.stop();
+                    self.overlay_message("Recognition broke down. The audio and the text so far are saved.");
+                }
+                self.finish_if_done();
+            }
+        }
     }
 
     fn stop(&mut self) {
+        let Some(session) = self.session.as_mut() else { return };
         log::line("stop");
-        // Dropping the stream stops the microphone.
-        self.state = State::Finishing;
-        let _ = self.engine.send(Command::Stop);
-    }
-
-    /// Drops the running dictation; what was said so far stays saved, and in the menu.
-    fn cancel(&mut self) {
-        if matches!(self.state, State::Idle) {
-            return;
+        session.stopping = true;
+        for track in &mut session.tracks {
+            track.stream = None; // the devices stop
+            if !track.done {
+                let _ = track.recognizer.send(Command::Stop);
+            }
         }
+        self.finish_if_done();
+    }
+
+    /// Drops the running session: no paste, no final pass; what was said so far stays saved (and a dictation's, in
+    /// the menu). How Esc drops a dictation, how a session that can't start is undone, and how quitting ends one.
+    fn cancel(&mut self) {
+        let Some(session) = self.session.take() else { return };
         log::line("cancel");
-        let _ = self.engine.send(Command::Cancel);
-        self.end_dictation();
+        // Dropping the session drops its streams and the recognizers' senders: they end without a report.
+        self.close(session, false);
     }
 
-    /// Whether a report about the dictation of this number is about the running one.
-    fn is_running(&self, dictation: u64) -> bool {
-        dictation == self.dictation && !matches!(self.state, State::Idle)
+    /// Once every recognizer of a stopping session has given its last words: closes it.
+    fn finish_if_done(&mut self) {
+        if self.session.as_ref().is_some_and(|s| s.stopping && s.tracks.iter().all(|t| t.done)) {
+            let session = self.session.take().expect("checked");
+            self.close(session, true);
+        }
     }
 
-    /// Before quitting: drops a running dictation, gives the clipboard back and lets the recordings reach the disk.
+    /// Ends a session: completes its files; a finished dictation's text is pasted, a finished meeting's transcript is
+    /// redone with full context in the background.
+    fn close(&mut self, mut session: Session, finished: bool) {
+        for track in &mut session.tracks {
+            track.stream = None;
+        }
+        let _ = self.hotkeys.unregister(self.cancel_key);
+        self.overlay.hide();
+        let _ = self.tray.set_icon_templated(Some(icon(false)));
+        self.dictation_item.set_text("Start dictation");
+        self.meeting_item.set_text("Start meeting recording");
+        self.dictation_item.set_enabled(true);
+        self.meeting_item.set_enabled(true);
+
+        match session.kind {
+            Kind::Dictation => {
+                let track = &session.tracks[0];
+                let text = if finished { track.text.text() } else { track.text.so_far().trim().to_owned() };
+                if text.is_empty() && session.started.elapsed() < TOO_SHORT {
+                    let _ = track.wav.send(Wav::Discard);
+                    let _ = std::fs::remove_file(&session.text_path);
+                    return;
+                }
+                let _ = track.wav.send(Wav::Finish);
+                if let Err(e) = files::write_text(&session.text_path, &text) {
+                    log::line(&format!("saving the text: {e}"));
+                }
+                log::line(&format!("dictation: {} chars", text.chars().count()));
+                if !text.is_empty() {
+                    self.recent.insert(0, Saved { when: session.when.clone(), text: text.clone() });
+                    self.recent.truncate(RECENT);
+                    self.show_recent();
+                    if finished {
+                        self.paste(&text);
+                    }
+                }
+            }
+            Kind::Meeting => {
+                for track in &session.tracks {
+                    let _ = track.wav.send(Wav::Finish);
+                }
+                let live = meeting_markdown(&session, &live_body(&session));
+                if let Err(e) = files::write_text(&session.text_path, &live) {
+                    log::line(&format!("saving the transcript: {e}"));
+                }
+                log::line(&format!("meeting saved: {}", session.name));
+                if finished && let Ok(models) = self.models.clone() {
+                    self.notify("Meeting saved. Transcribing it again with full context…");
+                    self.final_pass(session, models);
+                }
+            }
+        }
+    }
+
+    /// Recognizes a meeting's tracks again, whole, once their files are complete, and replaces the live transcript.
+    fn final_pass(&self, mut session: Session, models: Arc<Models>) {
+        let langs = LANGUAGES[self.language].1;
+        let proxy = self.proxy.clone();
+        let threads: Vec<_> = session.tracks.iter_mut().filter_map(|t| t.wav_thread.take()).collect();
+        let duration = session.started.elapsed();
+        std::thread::spawn(move || {
+            for t in threads {
+                let _ = t.join();
+            }
+            let mut words = Vec::new();
+            for track in &session.tracks {
+                match wav::read(&track.wav_path) {
+                    Ok(audio) => words.push(recognizer::transcribe(&models, &audio, langs)),
+                    Err(e) => {
+                        let _ = proxy.send_event(UserEvent::MeetingDone(Err(e.to_string())));
+                        return;
+                    }
+                }
+            }
+            let tracks: Vec<(&str, &[tinyasr::Word])> =
+                session.tracks.iter().zip(&words).map(|(t, w)| (t.speaker, w.as_slice())).collect();
+            let text = markdown(&session.name, duration, &transcript::merge(&tracks), "final");
+            let result = files::write_text(&session.text_path, &text)
+                .map(|_| session.text_path.parent().map(PathBuf::from).unwrap_or_default())
+                .map_err(|e| e.to_string());
+            let _ = proxy.send_event(UserEvent::MeetingDone(result));
+        });
+    }
+
+    /// While a meeting is recorded: if nobody has said a word for a while, asks whether it has ended.
+    fn quiet_check(&mut self, number: u64) {
+        let running = |s: &Session| s.number == number && !s.stopping;
+        let Some(session) = self.session.as_ref().filter(|s| running(s)) else { return };
+        let quiet = session.last_speech.elapsed();
+        if self.ask_item.is_checked() && quiet >= QUIET_FOR && Instant::now() >= session.ask_after {
+            let stop = overlay::ask(
+                self.mtm,
+                "Has the meeting ended?",
+                &format!(
+                    "Nobody has said anything for {} minutes, and the meeting is still being recorded.",
+                    quiet.as_secs() / 60
+                ),
+                "Stop recording",
+                "Keep recording",
+            );
+            // The question may have waited a while: the session may have ended meanwhile.
+            match self.session.as_mut().filter(|s| running(s)) {
+                Some(_) if stop => self.stop(),
+                Some(s) => s.ask_after = Instant::now() + ASK_AGAIN_AFTER,
+                None => {}
+            }
+        }
+        if self.session.as_ref().is_some_and(running) {
+            self.after(CHECK_EVERY, UserEvent::QuietCheck(number));
+        }
+    }
+
+    /// Before quitting: ends a running session, gives the clipboard back and lets the audio reach the disk.
     fn quit(&mut self) {
+        let threads: Vec<JoinHandle<()>> = self
+            .session
+            .as_mut()
+            .map(|s| s.tracks.iter_mut().filter_map(|t| t.wav_thread.take()).collect())
+            .unwrap_or_default();
         self.cancel();
         if let Some(before) = self.clipboard.take() {
             paste::restore(before);
         }
-        let _ = self.saver.send(Save::Exit);
-        if let Some(thread) = self.saver_thread.take() {
-            let _ = thread.join();
+        for t in threads {
+            let _ = t.join();
         }
-    }
-
-    /// Closes the running dictation: its recording is finished, its text goes to the menu, the app goes idle.
-    fn end_dictation(&mut self) {
-        let _ = self.saver.send(Save::Finish);
-        if !self.text.trim().is_empty() {
-            self.recent.insert(0, Saved { when: self.started.clone(), text: std::mem::take(&mut self.text) });
-            self.recent.truncate(RECENT);
-            self.show_recent();
-        }
-        self.state = State::Idle;
-        let _ = self.hotkeys.unregister(self.cancel_key);
-        self.overlay.hide();
-        let _ = self.tray.set_icon_templated(Some(icon(false)));
-        self.toggle_item.set_text("Начать диктовку");
     }
 
     /// Pastes the text into the focused app, or, without Accessibility access, leaves it on the clipboard.
     fn paste(&mut self, text: &str) {
         if !paste::allowed(false) {
             paste::copy(text);
-            return self.notify("Нет доступа Accessibility: текст в буфере обмена, вставьте ⌘V.");
+            return self.notify("No Accessibility access: the text is on the clipboard, paste it with ⌘V.");
         }
         self.clipboard = Some(paste::paste(text));
         self.after(RESTORE_AFTER, UserEvent::RestoreClipboard);
     }
 
-    /// Shows the running dictation's text, under a warning if it isn't being saved.
-    fn show_text(&self) {
-        match &self.unsaved {
-            Some(e) => self.overlay.show(&format!("⚠️ Не сохраняется на диск: {e}\n\n{}", self.text)),
-            None => self.overlay.show(&self.text),
+    /// Shows the running session's text in the panel, under a warning if its audio isn't being saved.
+    fn show_live(&self) {
+        let Some(session) = self.session.as_ref().filter(|s| s.show_live) else { return };
+        let text = match session.kind {
+            Kind::Dictation => session.tracks[0].text.so_far(),
+            Kind::Meeting => {
+                let tracks: Vec<(&str, &Transcript)> = session.tracks.iter().map(|t| (t.speaker, &t.text)).collect();
+                transcript::merge_live(&tracks)
+            }
+        };
+        match &session.unsaved {
+            Some(e) => self.overlay.show(&format!("⚠️ Not saved to disk: {e}\n\n{text}")),
+            None => self.overlay.show(&text),
+        }
+    }
+
+    /// A message in the panel while a session shows its text (the next text replaces it), or for a few seconds when
+    /// none runs.
+    fn overlay_message(&mut self, msg: &str) {
+        match &self.session {
+            Some(s) if s.show_live => self.overlay.show(msg),
+            Some(_) => {}
+            None => self.notify(msg),
         }
     }
 
@@ -467,12 +781,12 @@ impl App {
         });
     }
 
-    /// Fills the "Последние диктовки" menu: each item copies its dictation's text.
+    /// Fills the "Recent dictations" menu: each item copies its dictation's text.
     fn show_recent(&mut self) {
         while self.recent_menu.remove_at(0).is_some() {}
         self.recent_ids.clear();
         if self.recent.is_empty() {
-            let _ = self.recent_menu.append(&MenuItem::new("Пока пусто", false, None));
+            let _ = self.recent_menu.append(&MenuItem::new("Nothing yet", false, None));
         }
         for saved in &self.recent {
             let item = MenuItem::new(format!("{} · {}", saved.when, preview(&saved.text)), true, None);
@@ -480,6 +794,31 @@ impl App {
             let _ = self.recent_menu.append(&item);
         }
     }
+}
+
+/// A meeting's transcript so far: the final words of each track.
+fn live_body(session: &Session) -> String {
+    let tracks: Vec<(&str, &[tinyasr::Word])> =
+        session.tracks.iter().map(|t| (t.speaker, t.text.committed.as_slice())).collect();
+    transcript::merge(&tracks)
+}
+
+/// A meeting's live transcript file.
+fn meeting_markdown(session: &Session, body: &str) -> String {
+    let state = if session.stopping { "live (being redone with full context)" } else { "live" };
+    markdown(&session.name, session.started.elapsed(), body, state)
+}
+
+/// A meeting's transcript file: what it is, then its lines.
+fn markdown(name: &str, duration: Duration, body: &str, state: &str) -> String {
+    let secs = duration.as_secs();
+    format!(
+        "# Meeting {name}\n\n- Duration: {:02}:{:02}:{:02}\n- Audio: me.wav (microphone), them.wav (what the Mac \
+         played)\n- Transcript: {state}\n\n{body}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
 }
 
 /// The start of a text on one line, for a menu item.

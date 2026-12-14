@@ -21,6 +21,8 @@
 	<key>LSUIElement</key>
 	<true/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>tinydictate превращает речь в текст прямо на этом Mac: звук никуда не уходит.</string>
+	<string>tinydictate turns your speech into text on this Mac; the audio never leaves it.</string>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>tinydictate records what the Mac plays during a meeting (the other side of a call) to transcribe it on this Mac.</string>
 </dict>
 </plist>
