@@ -7,6 +7,8 @@ use std::time::Instant;
 
 use tinyasr::{Event, Files, Models, Options, Session, Word};
 
+use crate::log;
+
 /// What the app asks of the recognizer.
 pub enum Command {
     /// Start a dictation in these languages (codes of the model's).
@@ -36,7 +38,10 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
         .name("recognizer".into())
         .spawn(move || {
             let models = match load(&dir) {
-                Ok(m) => m,
+                Ok(m) => {
+                    log::line(&format!("models loaded: {:?}", m.langs()));
+                    m
+                }
                 Err(e) => return report(Update::Error(e)),
             };
             while let Ok(cmd) = rx.recv() {
@@ -50,9 +55,15 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         Command::Audio(pcm) => {
+                            let t = Instant::now();
                             text.apply(session.push(&pcm));
+                            let took = t.elapsed();
+                            if took.as_millis() > 200 {
+                                log::line(&format!("slow push: {} ms", took.as_millis()));
+                            }
                             let now = text.so_far();
                             if now != shown {
+                                log::line(&format!("text: {} chars", now.chars().count()));
                                 report(Update::Text(now.clone()));
                                 shown = now;
                             }

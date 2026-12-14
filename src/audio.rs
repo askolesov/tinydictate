@@ -3,6 +3,8 @@
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, Stream};
 
+use crate::log;
+
 const RATE: f64 = 16_000.0;
 
 /// Starts capturing; `send` gets each piece of 16 kHz mono audio. Capture stops when the stream is dropped.
@@ -13,8 +15,16 @@ pub fn capture(mut send: impl FnMut(Vec<f32>) + Send + 'static) -> Result<Stream
         return Err(format!("unsupported sample format {:?}", supported.sample_format()));
     }
     let config = supported.config();
+    log::line(&format!(
+        "microphone: {}, {:?} Hz, {} ch, {:?}",
+        device.description().map(|d| d.name().to_owned()).unwrap_or_default(),
+        config.sample_rate,
+        config.channels,
+        config.buffer_size
+    ));
     let channels = config.channels as usize;
     let mut down = Downsampler::new(config.sample_rate as f64 / RATE);
+    let mut meter = Meter::default();
     let stream = device
         .build_input_stream(
             config,
@@ -23,11 +33,12 @@ pub fn capture(mut send: impl FnMut(Vec<f32>) + Send + 'static) -> Result<Stream
                 for frame in data.chunks_exact(channels) {
                     down.push(frame.iter().sum::<f32>() / channels as f32, &mut out);
                 }
+                meter.add(&out);
                 if !out.is_empty() {
                     send(out);
                 }
             },
-            |e| eprintln!("microphone: {e}"),
+            |e| log::line(&format!("microphone error: {e}")),
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -57,6 +68,29 @@ impl Downsampler {
             self.sum = 0.0;
             self.count = 0;
             self.time -= self.ratio;
+        }
+    }
+}
+
+/// Logs, once a second of audio, how much came and how loud it was (to tell silence from a dead stream).
+#[derive(Default)]
+struct Meter {
+    samples: usize,
+    energy: f64,
+    peak: f32,
+}
+
+impl Meter {
+    fn add(&mut self, pcm: &[f32]) {
+        for &x in pcm {
+            self.energy += (x * x) as f64;
+            self.peak = self.peak.max(x.abs());
+        }
+        self.samples += pcm.len();
+        if self.samples >= RATE as usize {
+            let rms = (self.energy / self.samples as f64).sqrt();
+            log::line(&format!("audio: {} samples, rms {rms:.4}, peak {:.3}", self.samples, self.peak));
+            *self = Meter::default();
         }
     }
 }

@@ -2,6 +2,7 @@
 
 mod audio;
 mod engine;
+mod log;
 mod overlay;
 mod paste;
 
@@ -110,7 +111,7 @@ impl App {
         let cancel_key = HotKey::new(None, Code::Escape);
         let hotkeys = GlobalHotKeyManager::new().expect("global hotkeys");
         if let Err(e) = hotkeys.register(toggle_key) {
-            eprintln!("⌘⇧S: {e}");
+            log::line(&format!("⌘⇧S: {e}"));
         }
 
         let toggle_item =
@@ -180,6 +181,7 @@ impl App {
                 }
             }
             UserEvent::Engine(Update::Final(text)) => {
+                log::line(&format!("final: {} chars", text.chars().count()));
                 if matches!(self.state, State::Finishing) {
                     self.set_idle();
                     if !text.is_empty() {
@@ -193,7 +195,7 @@ impl App {
                 }
             }
             UserEvent::Engine(Update::Error(e)) => {
-                eprintln!("recognizer: {e}");
+                log::line(&format!("recognizer: {e}"));
                 self.error = Some(e);
             }
             UserEvent::RestoreClipboard(before) => paste::restore(before),
@@ -213,6 +215,7 @@ impl App {
             self.overlay.show(&format!("Не загрузилась модель: {e}"));
             return;
         }
+        log::line(&format!("start, {}", LANGUAGES[self.language].1));
         let langs = LANGUAGES[self.language].1.split(',').map(str::to_owned).collect();
         let _ = self.engine.send(Command::Start(langs));
         let engine = self.engine.clone();
@@ -221,6 +224,7 @@ impl App {
         }) {
             Ok(mic) => self.state = State::Recording { _mic: mic },
             Err(e) => {
+                log::line(&format!("microphone: {e}"));
                 let _ = self.engine.send(Command::Cancel);
                 self.overlay.show(&format!("Микрофон: {e}"));
                 return;
@@ -233,6 +237,7 @@ impl App {
     }
 
     fn stop(&mut self) {
+        log::line("stop");
         // Dropping the stream stops the microphone.
         self.state = State::Finishing;
         let _ = self.engine.send(Command::Stop);
@@ -242,6 +247,7 @@ impl App {
         if matches!(self.state, State::Idle) {
             return;
         }
+        log::line("cancel");
         let _ = self.engine.send(Command::Cancel);
         self.set_idle();
     }
