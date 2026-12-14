@@ -15,11 +15,12 @@ dictation and voice-message transcription.
   plays ("Them", through a Core Audio process tap; macOS 14.2+, asks for system audio access).
 - Each track is recognized live; when the meeting ends both are recognized again, whole, with full
   context, and merged by time into `transcript.md`: `[00:12:31] Me: …` / `[00:12:40] Them: …`.
+  If the app quits (or crashes) before that pass ends, it runs again at the next start.
 - While a meeting is transcribed again the menu bar icon turns amber and the menu shows how far it got.
 - **Settings → Show live text in meetings** turns the panel on or off, also mid-meeting.
 - If no word is recognized on either track for 5 minutes, the app asks whether the meeting has
   ended; "Keep recording" silences the question for 10 minutes. **Settings → Ask to stop when a meeting goes
-  quiet** (menu) turns the question off, also mid-meeting.
+  quiet** turns the question off, also mid-meeting.
 
 Language: Russian, English, or both (menu). Model: `en-ru-uk` (63M parameters, ~40 MB).
 
@@ -54,7 +55,7 @@ models) and unpacks the models into `models/`.
 
 ## Permissions
 
-- **Microphone**: asked on the first dictation.
+- **Microphone**: asked on the first dictation or meeting.
 - **System audio recording**: asked on the first meeting.
 - **Accessibility** (System Settings → Privacy & Security → Accessibility): needed to paste the
   text (the app presses ⌘V); without it the text is left on the clipboard. The build is signed ad
@@ -65,13 +66,15 @@ models) and unpacks the models into `models/`.
 
 | Piece | Does |
 |---|---|
-| `src/main.rs` | the menu bar item, the hotkeys, sessions (a dictation or a meeting) and their tracks |
+| `src/main.rs` | the hotkeys, sessions (a dictation or a meeting) and their tracks |
+| `src/menu.rs` | the menu bar icon and menu |
+| `src/meeting.rs` | a meeting's transcript file and its full-context pass |
 | `src/audio.rs` | the microphone or what the Mac plays (cpal), down to 16 kHz mono, kept in time |
-| `src/recognizer.rs` | the models; a live tinyasr session per track; the full-context pass over a file |
+| `src/recognizer.rs` | the models and languages; a live tinyasr session per track; the pass over a file |
 | `src/wav.rs` | a thread per track that writes its WAV as audio comes |
 | `src/transcript.rs` | a track's words; two tracks merged into a meeting transcript |
 | `src/files.rs` | where dictations and meetings are kept |
-| `src/overlay.rs` | the panel with the text (an `NSPanel` that never takes focus) |
+| `src/overlay.rs` | the panel with the text (an `NSPanel` that never takes focus), the yes/no dialog |
 | `src/paste.rs` | the paste: clipboard, ⌘V, then the old clipboard back unless something was copied since |
 | `src/log.rs` | the log file and local time |
 

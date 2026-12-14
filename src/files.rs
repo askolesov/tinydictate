@@ -1,11 +1,9 @@
 //! Where things are kept, in ~/.tinydictate: `dictations/` (each one's `<date time>.wav` and `.txt`, the last `KEEP`)
-//! and `meetings/<date time>/` (never removed).
+//! and `meetings/<date time>/` (`me.wav`, `them.wav`, `transcript.md`; never removed).
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-
-use crate::log;
 
 /// How many dictations are kept.
 const KEEP: usize = 500;
@@ -17,12 +15,37 @@ pub struct Saved {
     pub text: String,
 }
 
-pub fn root() -> PathBuf {
-    log::home().join(".tinydictate")
+/// A dictation's files.
+pub struct Dictation {
+    pub wav: PathBuf,
+    pub text: PathBuf,
 }
 
-/// Makes room for a new dictation and returns its path without the extension, e.g. `…/dictations/2026-12-14 18-05-49`.
-pub fn new_dictation(name: &str) -> io::Result<PathBuf> {
+/// A meeting's files.
+pub struct Meeting {
+    pub dir: PathBuf,
+    pub transcript: PathBuf,
+    /// The microphone's track, then what the Mac played.
+    pub wavs: [PathBuf; 2],
+}
+
+impl Meeting {
+    fn at(dir: PathBuf) -> Meeting {
+        Meeting { transcript: dir.join("transcript.md"), wavs: [dir.join("me.wav"), dir.join("them.wav")], dir }
+    }
+}
+
+/// The person's home folder.
+pub fn home() -> PathBuf {
+    std::env::var_os("HOME").map(PathBuf::from).expect("HOME is set")
+}
+
+pub fn root() -> PathBuf {
+    home().join(".tinydictate")
+}
+
+/// Makes room for a new dictation named `name` (a start time, as `2026-12-14 18-05-49`) and returns its files.
+pub fn new_dictation(name: &str) -> io::Result<Dictation> {
     let dir = root().join("dictations");
     fs::create_dir_all(&dir)?;
     let names = dictation_names(&dir)?;
@@ -30,22 +53,35 @@ pub fn new_dictation(name: &str) -> io::Result<PathBuf> {
         let _ = fs::remove_file(dir.join(format!("{old}.wav")));
         let _ = fs::remove_file(dir.join(format!("{old}.txt")));
     }
-    Ok(unused(&dir, name, |p| p.with_extension("wav").exists()))
+    let base = unused(&dir, name, |p| p.with_extension("wav").exists());
+    Ok(Dictation { wav: base.with_extension("wav"), text: base.with_extension("txt") })
 }
 
-/// Creates a new meeting's folder.
-pub fn new_meeting(name: &str) -> io::Result<PathBuf> {
+/// Creates a new meeting's folder, named `name`, and returns its files.
+pub fn new_meeting(name: &str) -> io::Result<Meeting> {
     let dir = root().join("meetings");
     fs::create_dir_all(&dir)?;
     let path = unused(&dir, name, |p| p.exists());
     fs::create_dir(&path)?;
-    Ok(path)
+    Ok(Meeting::at(path))
 }
 
-/// Replaces a text file; written to a temporary file first, so a crash never leaves it half written.
+/// The meetings whose transcript says `marker`: those whose last pass didn't finish.
+pub fn meetings_marked(marker: &str) -> Vec<Meeting> {
+    let Ok(entries) = fs::read_dir(root().join("meetings")) else { return Vec::new() };
+    entries
+        .filter_map(|e| Some(Meeting::at(e.ok()?.path())))
+        .filter(|m| fs::read_to_string(&m.transcript).is_ok_and(|t| t.contains(marker)))
+        .collect()
+}
+
+/// Replaces a text file: written to a temporary file and flushed to disk first, so a crash leaves the old text or the
+/// new, never half of one.
 pub fn write_text(path: &Path, text: &str) -> io::Result<()> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, text)?;
+    let mut file = fs::File::create(&tmp)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
     fs::rename(tmp, path)
 }
 
@@ -58,12 +94,15 @@ pub fn recent_dictations(n: usize) -> Vec<Saved> {
         .into_iter()
         .filter_map(|name| {
             let text = fs::read_to_string(dir.join(format!("{name}.txt"))).ok()?;
-            // `2026-12-14 18-05-49` → `14.12 18:05`
-            let when = format!("{}.{} {}:{}", name.get(8..10)?, name.get(5..7)?, name.get(11..13)?, name.get(14..16)?);
-            (!text.trim().is_empty()).then_some(Saved { when, text })
+            (!text.trim().is_empty()).then_some(Saved { when: when(&name)?, text })
         })
         .take(n)
         .collect()
+}
+
+/// When something named by its start time started, as `14.12 18:05`: `2026-12-14 18-05-49` → `14.12 18:05`.
+pub fn when(name: &str) -> Option<String> {
+    Some(format!("{}.{} {}:{}", name.get(8..10)?, name.get(5..7)?, name.get(11..13)?, name.get(14..16)?))
 }
 
 /// `dir/name`, or `dir/name 2`, … if that is taken (two starts in one second).
@@ -85,4 +124,16 @@ fn dictation_names(dir: &Path) -> io::Result<Vec<String>> {
         .collect();
     names.sort();
     Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn when_reads_a_start_time_name() {
+        assert_eq!(when("2026-12-14 18-05-49").as_deref(), Some("14.12 18:05"));
+        assert_eq!(when("2026-12-14 18-05-49 2").as_deref(), Some("14.12 18:05"));
+        assert_eq!(when("junk"), None);
+    }
 }

@@ -1,16 +1,15 @@
-//! A plain log file, ~/Library/Logs/tinydictate.log, to see what happened in a dictation; and the local time and home
-//! folder the app names its files by.
+//! A plain log file, ~/Library/Logs/tinydictate.log, to see what happened in a dictation or a meeting; and the local
+//! time the app stamps it and names its files by.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 static FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 
 pub fn line(msg: &str) {
     let file = FILE.get_or_init(|| {
-        let path = home().join("Library/Logs/tinydictate.log");
+        let path = crate::files::home().join("Library/Logs/tinydictate.log");
         OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
     });
     let t = local_time();
@@ -20,11 +19,6 @@ pub fn line(msg: &str) {
     if let Some(Ok(mut f)) = file.as_ref().map(Mutex::lock) {
         let _ = writeln!(f, "{stamp} {msg}");
     }
-}
-
-/// The person's home folder.
-pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).expect("HOME is set")
 }
 
 /// A moment in local time.

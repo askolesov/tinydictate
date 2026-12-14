@@ -16,6 +16,9 @@ pub const SAMPLE_RATE: u32 = 16_000;
 /// noise, but a Bluetooth headset whose voice link dropped (AirPods do, seconds after a quick re-open) delivers pure
 /// zeros. Not for what the Mac plays: that is pure zeros whenever nothing plays.
 const DEAD_AFTER: usize = SAMPLE_RATE as usize / 2;
+/// The same for a microphone opened again: its link may take a while to come up, but if it never carries sound, it is
+/// dead too.
+const DEAD_AFTER_REOPEN: usize = SAMPLE_RATE as usize * 3;
 /// How far audio may arrive behind the clock before the gap counts as lost audio, filled with silence.
 const LATE_BY: u64 = SAMPLE_RATE as u64 / 4;
 
@@ -63,11 +66,12 @@ impl Timeline {
 }
 
 /// Starts capturing from `source`; `send` gets each piece of 16 kHz mono audio, gaps filled in on `timeline`. `dead`
-/// is called if the device reports an error, or if the microphone's input, once it has carried sound, turns to pure
-/// zeros (a link still coming up may start with zeros); it may be called more than once. Capture stops when the
-/// stream is dropped.
+/// is called if the device reports an error, or if the microphone's input turns to pure zeros: once it has carried
+/// sound (a link still coming up may start with zeros), or, when `reopened`, for longer than a link takes to come up.
+/// It may be called more than once. Capture stops when the stream is dropped.
 pub fn capture(
     source: Source,
+    reopened: bool,
     timeline: Arc<Timeline>,
     mut send: impl FnMut(Vec<f32>) + Send + 'static,
     dead: impl Fn() + Clone + Send + 'static,
@@ -101,7 +105,8 @@ pub fn capture(
     let mut down = Downsampler::new(config.sample_rate as f64 / SAMPLE_RATE as f64);
     let watch_zeros = matches!(source, Source::Microphone);
     let mut zeros = 0;
-    let mut heard = false;
+    let mut heard = reopened;
+    let dead_after = if reopened { DEAD_AFTER_REOPEN } else { DEAD_AFTER };
     let on_error = dead.clone();
     let mut first = true;
     // The data callback runs on the audio thread: it must not block, so it only computes and hands on.
@@ -127,7 +132,7 @@ pub fn capture(
                         zeros = 0;
                         heard = true;
                     }
-                    if heard && zeros >= DEAD_AFTER {
+                    if heard && zeros >= dead_after {
                         heard = false; // once per stretch of zeros
                         dead();
                     }

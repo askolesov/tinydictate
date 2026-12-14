@@ -9,7 +9,7 @@ app:
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/models
 	cp bundle/Info.plist $(APP)/Contents/
 	cp target/release/tinydictate $(APP)/Contents/MacOS/
-	cp $(addprefix models/,en-ru-uk.tzf silero_vad.onnx tinypar.tpar) $(APP)/Contents/Resources/models/
+	cp $(filter-out %.tmp,$(wildcard models/*)) $(APP)/Contents/Resources/models/
 	codesign --force --sign - --identifier com.askolesov.tinydictate $(APP)
 
 install: app

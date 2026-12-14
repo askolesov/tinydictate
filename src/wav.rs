@@ -23,35 +23,41 @@ pub enum Wav {
     Discard,
 }
 
-/// Starts writing a new WAV at `path`; `failed` is told, once, why it couldn't be written. The thread ends at `Finish`
-/// or `Discard`, or when every sender is gone.
+/// Starts writing a new WAV at `path`; `failed` is told at once, and once, if it can't be written. The thread ends at
+/// `Finish` or `Discard`, or when every sender is gone.
 pub fn spawn(path: PathBuf, failed: impl FnOnce(String) + Send + 'static) -> (Sender<Wav>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let thread = thread::Builder::new()
         .name("wav".into())
         .spawn(move || {
-            let mut writer = Writer::create(&path);
-            let mut discard = false;
+            let mut failed = Some(failed);
+            let mut fail = |e: io::Error| {
+                log::line(&format!("{}: {e}", path.display()));
+                if let Some(failed) = failed.take() {
+                    failed(e.to_string());
+                }
+            };
+            let mut writer = Writer::create(&path).map_err(&mut fail).ok();
             while let Ok(msg) = rx.recv() {
                 match msg {
-                    Wav::Audio(pcm) => writer = writer.and_then(|mut w| w.add(&pcm).map(|_| w)),
+                    Wav::Audio(pcm) => {
+                        if let Some(Err(e)) = writer.as_mut().map(|w| w.add(&pcm)) {
+                            fail(e);
+                            writer = None;
+                        }
+                    }
                     Wav::Finish => break,
                     Wav::Discard => {
-                        discard = true;
-                        break;
+                        let _ = fs::remove_file(&path);
+                        return;
                     }
                 }
             }
-            if discard {
-                let _ = fs::remove_file(&path);
-                return;
-            }
-            if let Ok(w) = &writer {
+            if let Some(mut w) = writer {
                 log::line(&format!("{}: {:.1} s", path.display(), w.samples as f32 / SAMPLE_RATE as f32));
-            }
-            if let Err(e) = writer.and_then(|mut w| w.write_header()) {
-                log::line(&format!("{}: {e}", path.display()));
-                failed(e.to_string());
+                if let Err(e) = w.write_header() {
+                    fail(e);
+                }
             }
         })
         .expect("start a wav thread");
@@ -82,7 +88,7 @@ impl Writer {
             self.file.write_all(&((x.clamp(-1.0, 1.0) * i16::MAX as f32) as i16).to_le_bytes())?;
         }
         let before = self.samples;
-        self.samples += pcm.len() as u32;
+        self.samples = self.samples.saturating_add(pcm.len() as u32);
         if before / HEADER_EVERY != self.samples / HEADER_EVERY {
             self.write_header()?;
         }
@@ -100,9 +106,10 @@ impl Writer {
     }
 }
 
-/// The 44-byte header of a 16 kHz, 16-bit mono WAV holding `samples` samples.
+/// The 44-byte header of a 16 kHz, 16-bit mono WAV holding `samples` samples. Past the format's 4 GB (37 hours) the
+/// sizes stay at their maximum; this app reads its WAVs to their end anyway.
 fn header(samples: u32) -> [u8; HEADER_LEN as usize] {
-    let data = samples * 2;
+    let data = samples.saturating_mul(2).min(u32::MAX - 36);
     let mut h = [0u8; HEADER_LEN as usize];
     let mut put = |at: usize, bytes: &[u8]| h[at..at + bytes.len()].copy_from_slice(bytes);
     put(0, b"RIFF");

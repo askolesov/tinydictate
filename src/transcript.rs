@@ -5,6 +5,15 @@ use tinyasr::{Event, Word};
 /// A silence longer than this between two words starts a new line of a meeting's transcript.
 const PAUSE: f32 = 1.5;
 
+/// What recognition's events brought.
+#[derive(Default)]
+pub struct Applied {
+    /// Words came: someone spoke.
+    pub speech: bool,
+    /// The final words changed.
+    pub final_changed: bool,
+}
+
 /// A track's words: final ones and the guess at the rest.
 #[derive(Default)]
 pub struct Transcript {
@@ -13,25 +22,29 @@ pub struct Transcript {
 }
 
 impl Transcript {
-    /// Applies recognition's events; returns whether any words came (speech, not just a pause).
-    pub fn apply(&mut self, events: Vec<Event>) -> bool {
-        let mut words = false;
+    /// Applies recognition's events.
+    pub fn apply(&mut self, events: Vec<Event>) -> Applied {
+        let mut applied = Applied::default();
         for e in events {
             match e {
                 Event::Commit(new) => {
-                    words |= !new.is_empty();
+                    applied.speech |= !new.is_empty();
+                    applied.final_changed |= !new.is_empty();
                     self.committed.extend(new);
                     self.partial.clear();
                 }
-                Event::Replace(all) => self.committed = all,
+                Event::Replace(all) => {
+                    applied.final_changed = true;
+                    self.committed = all;
+                }
                 Event::Partial { open, tail } => {
-                    words |= !open.is_empty() || !tail.is_empty();
+                    applied.speech |= !open.is_empty() || !tail.is_empty();
                     self.partial = open.into_iter().chain(tail).collect();
                 }
                 Event::Language(_) | Event::Eou { .. } => {}
             }
         }
-        words
+        applied
     }
 
     /// Every word so far, the guesses included.
@@ -43,13 +56,9 @@ impl Transcript {
     pub fn text(&self) -> String {
         join(&self.committed).trim().to_owned()
     }
-
-    fn all(&self) -> Vec<Word> {
-        self.committed.iter().chain(&self.partial).cloned().collect()
-    }
 }
 
-/// A meeting's speakers' tracks merged into lines in time order: `[00:12:31] Me: …`.
+/// A meeting's speakers' words merged into lines in time order: `[00:12:31] Me: …`.
 pub fn merge(tracks: &[(&str, &[Word])]) -> String {
     let mut lines: Vec<(f32, &str, String)> = Vec::new();
     for (speaker, words) in tracks {
@@ -58,19 +67,27 @@ pub fn merge(tracks: &[(&str, &[Word])]) -> String {
         }
     }
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out = String::new();
-    for (start, speaker, text) in lines {
-        let s = start as u32;
-        out.push_str(&format!("[{:02}:{:02}:{:02}] {speaker}: {text}\n", s / 3600, s / 60 % 60, s % 60));
-    }
-    out
+    lines.into_iter().map(|(start, speaker, text)| format!("[{}] {speaker}: {text}\n", clock(start as u64))).collect()
 }
 
-/// The tracks' text so far, for the live panel.
-pub fn merge_live(tracks: &[(&str, &Transcript)]) -> String {
-    let words: Vec<Vec<Word>> = tracks.iter().map(|(_, t)| t.all()).collect();
+/// The speakers' transcripts merged: their final words, and with `guesses`, the words not final yet too (for the live
+/// panel).
+pub fn merge_transcripts(tracks: &[(&str, &Transcript)], guesses: bool) -> String {
+    let words: Vec<Vec<Word>> = tracks
+        .iter()
+        .map(
+            |(_, t)| {
+                if guesses { t.committed.iter().chain(&t.partial).cloned().collect() } else { t.committed.clone() }
+            },
+        )
+        .collect();
     let tracks: Vec<(&str, &[Word])> = tracks.iter().zip(&words).map(|((s, _), w)| (*s, w.as_slice())).collect();
     merge(&tracks)
+}
+
+/// Seconds as `00:12:31`.
+pub fn clock(secs: u64) -> String {
+    format!("{:02}:{:02}:{:02}", secs / 3600, secs / 60 % 60, secs % 60)
 }
 
 /// A track's words in stretches of speech: each one's start and text. A stretch ends at a pause or a paragraph break.

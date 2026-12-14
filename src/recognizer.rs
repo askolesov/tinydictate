@@ -12,6 +12,10 @@ use tinyasr::{Event, Files, Models, Options, Session, Transcription, Word};
 
 use crate::log;
 
+/// The languages one can speak in: their menu title and the model's codes.
+pub const LANGUAGES: [(&str, &[&str]); 3] =
+    [("Russian", &["ru"]), ("English", &["en"]), ("Russian + English", &["ru", "en"])];
+
 /// What a live session is told.
 pub enum Command {
     /// 16 kHz mono audio.

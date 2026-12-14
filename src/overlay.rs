@@ -1,4 +1,5 @@
-//! The floating panel that shows the text while it is dictated. It never takes focus from the app being typed into.
+//! The panel at the bottom of the screen with the live text and the app's messages (it never takes focus from the app
+//! being typed into), and the yes/no dialog.
 
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
