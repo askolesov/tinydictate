@@ -65,7 +65,9 @@ impl Timeline {
     }
 }
 
-/// Starts capturing from `source`; `send` gets each piece of 16 kHz mono audio, gaps filled in on `timeline`. `dead`
+/// Starts capturing from `source`; `send` gets each piece of 16 kHz mono audio, gaps filled in on `timeline`;
+/// `started` is called when the first sound comes, not just samples: a Bluetooth headset delivers zeros for a moment
+/// while its link comes up, and speech then would be lost. `dead`
 /// is called if the device reports an error, or if the microphone's input turns to pure zeros: once it has carried
 /// sound (a link still coming up may start with zeros), or, when `reopened`, for longer than a link takes to come up.
 /// It may be called more than once. Capture stops when the stream is dropped.
@@ -74,6 +76,7 @@ pub fn capture(
     reopened: bool,
     timeline: Arc<Timeline>,
     mut send: impl FnMut(Vec<f32>) + Send + 'static,
+    started: impl FnOnce() + Send + 'static,
     dead: impl Fn() + Clone + Send + 'static,
 ) -> Result<Stream, String> {
     let host = cpal::default_host();
@@ -108,7 +111,7 @@ pub fn capture(
     let mut heard = reopened;
     let dead_after = if reopened { DEAD_AFTER_REOPEN } else { DEAD_AFTER };
     let on_error = dead.clone();
-    let mut first = true;
+    let mut started = Some(started);
     // The data callback runs on the audio thread: it must not block, so it only computes and hands on.
     let stream = device
         .build_input_stream(
@@ -121,9 +124,9 @@ pub fn capture(
                 if out.is_empty() {
                     return;
                 }
-                if first {
-                    first = false;
+                if started.is_some() && out.iter().any(|&x| x != 0.0) {
                     log::line(&format!("{}: audio is coming", source.name()));
+                    started.take().expect("checked")();
                 }
                 if watch_zeros {
                     if out.iter().all(|&x| x == 0.0) {

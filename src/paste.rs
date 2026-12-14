@@ -11,8 +11,9 @@ use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardType, NSPasteboardTypeString, NSPasteboardWriting};
 use objc2_foundation::{NSArray, NSData, NSString};
 
-/// The key code of V (the same key on every layout).
+/// The key codes of V and Return (the same keys on every layout).
 const KEY_V: u16 = 9;
+const KEY_RETURN: u16 = 36;
 /// Marks the pasted text as passing through, so clipboard managers don't keep it (nspasteboard.org).
 const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
 
@@ -88,11 +89,20 @@ pub fn restore(before: Before) {
     }
 }
 
+/// Presses Return in the focused app: sends what was pasted.
+pub fn press_return() {
+    press(KEY_RETURN, CGEventFlags::CGEventFlagNull);
+}
+
 fn press_command_v() {
+    press(KEY_V, CGEventFlags::CGEventFlagCommand);
+}
+
+fn press(key: u16, flags: CGEventFlags) {
     let Ok(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else { return };
     for down in [true, false] {
-        if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), KEY_V, down) {
-            event.set_flags(CGEventFlags::CGEventFlagCommand);
+        if let Ok(event) = CGEvent::new_keyboard_event(source.clone(), key, down) {
+            event.set_flags(flags);
             event.post(CGEventTapLocation::HID);
         }
     }

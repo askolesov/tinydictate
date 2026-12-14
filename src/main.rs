@@ -39,6 +39,8 @@ use recognizer::{Command, LANGUAGES, Update};
 use transcript::Transcript;
 use wav::Wav;
 
+/// How long after the paste Return is pressed, when a dictation is ended with Return.
+const SUBMIT_AFTER: Duration = Duration::from_millis(100);
 /// How long the pasted text stays on the clipboard before the old content comes back.
 const RESTORE_AFTER: Duration = Duration::from_millis(500);
 /// How long a message stays on screen.
@@ -71,6 +73,13 @@ enum UserEvent {
         session: u64,
         error: String,
     },
+    /// A track's device delivers audio.
+    AudioStarted {
+        session: u64,
+        track: usize,
+    },
+    /// Press Return after a paste: the dictation was ended with Return.
+    Submit,
     /// The device opened as the `opened`th on this track went dead.
     DeviceDead {
         session: u64,
@@ -115,6 +124,8 @@ struct Track {
     text: Transcript,
     /// The recognizer has ended: given its last words, or broken down.
     done: bool,
+    /// Its device has delivered audio.
+    hearing: bool,
 }
 
 /// A running dictation or meeting.
@@ -132,6 +143,8 @@ struct Session {
     tracks: Vec<Track>,
     /// Stopped by the person; waiting for the recognizers' last words.
     stopping: bool,
+    /// A dictation ended with Return: its text is pasted, then Return pressed.
+    submit: bool,
     /// Why the audio isn't being saved, if it isn't: the panel says so.
     unsaved: Option<String>,
     last_speech: Instant,
@@ -163,6 +176,7 @@ struct App {
     dictation_key: HotKey,
     meeting_key: HotKey,
     cancel_key: HotKey,
+    submit_key: HotKey,
     session: Option<Session>,
     sessions: u64,
     language: usize,
@@ -239,6 +253,7 @@ impl App {
         let dictation_key = HotKey::new(Some(MODIFIERS), DICTATION_KEY);
         let meeting_key = HotKey::new(Some(MODIFIERS), MEETING_KEY);
         let cancel_key = HotKey::new(None, Code::Escape);
+        let submit_key = HotKey::new(None, Code::Enter);
         let hotkeys = GlobalHotKeyManager::new().expect("global hotkeys");
         for key in [dictation_key, meeting_key] {
             if let Err(e) = hotkeys.register(key) {
@@ -256,6 +271,7 @@ impl App {
             dictation_key,
             meeting_key,
             cancel_key,
+            submit_key,
             session: None,
             sessions: 0,
             language: 0,
@@ -287,6 +303,11 @@ impl App {
                     self.toggle(Kind::Meeting);
                 } else if e.id == self.cancel_key.id() {
                     self.cancel();
+                } else if e.id == self.submit_key.id()
+                    && let Some(s) = self.session.as_mut().filter(|s| s.kind == Kind::Dictation && !s.stopping)
+                {
+                    s.submit = true;
+                    self.stop();
                 }
             }
             UserEvent::HotKey(_) => {}
@@ -330,6 +351,13 @@ impl App {
                     self.reopen(track, 1);
                 }
             }
+            UserEvent::AudioStarted { session, track } => {
+                if let Some(s) = self.session.as_mut().filter(|s| s.number == session) {
+                    s.tracks[track].hearing = true;
+                    self.show_live();
+                }
+            }
+            UserEvent::Submit => paste::press_return(),
             UserEvent::Reopen { session, track, attempt } => {
                 let closed = self
                     .session
@@ -431,6 +459,7 @@ impl App {
                     wav_thread: Some(wav_thread),
                     text: Transcript::default(),
                     done: false,
+                    hearing: false,
                 }
             })
             .collect::<Vec<_>>();
@@ -445,6 +474,7 @@ impl App {
             meeting,
             tracks,
             stopping: false,
+            submit: false,
             unsaved: None,
             last_speech: started,
             ask_after: started,
@@ -464,15 +494,17 @@ impl App {
 
         match kind {
             Kind::Dictation => {
-                if let Err(e) = self.hotkeys.register(self.cancel_key) {
-                    log::line(&format!("Esc hotkey: {e}"));
+                for key in [self.cancel_key, self.submit_key] {
+                    if let Err(e) = self.hotkeys.register(key) {
+                        log::line(&format!("Esc/Return hotkey: {e}"));
+                    }
                 }
-                self.overlay.show("Listening…");
+                self.show_live();
                 self.tray.set_running(Running::Dictation);
             }
             Kind::Meeting => {
                 self.after(CHECK_EVERY, UserEvent::QuietCheck(number));
-                self.overlay_message("Recording the meeting…");
+                self.show_live();
                 self.tray.set_running(Running::Meeting);
             }
         }
@@ -496,6 +528,12 @@ impl App {
             move |pcm| {
                 let _ = wav.send(Wav::Audio(pcm.clone()));
                 let _ = recognizer.send(Command::Audio(pcm));
+            },
+            {
+                let proxy = proxy.clone();
+                move || {
+                    let _ = proxy.send_event(UserEvent::AudioStarted { session: number, track: i });
+                }
             },
             move || {
                 let _ = proxy.send_event(UserEvent::DeviceDead { session: number, track: i, opened });
@@ -607,7 +645,7 @@ impl App {
         for track in &mut session.tracks {
             track.stream = None;
         }
-        let _ = self.hotkeys.unregister(self.cancel_key);
+        let _ = self.hotkeys.unregister_all(&[self.cancel_key, self.submit_key]);
         self.overlay.hide();
         self.tray.set_running(Running::Nothing);
         if session.heard_nothing() && session.started.elapsed() < TOO_SHORT {
@@ -641,8 +679,8 @@ impl App {
                     self.recent.insert(0, Saved { when, text: text.clone() });
                     self.recent.truncate(RECENT);
                     self.tray.show_recent(&self.recent);
-                    if finished {
-                        self.paste(&text);
+                    if finished && self.paste(&text) && session.submit {
+                        self.after(SUBMIT_AFTER, UserEvent::Submit);
                     }
                 }
             }
@@ -723,14 +761,17 @@ impl App {
         }
     }
 
-    /// Pastes the text into the focused app, or, without Accessibility access, leaves it on the clipboard.
-    fn paste(&mut self, text: &str) {
+    /// Pastes the text into the focused app, or, without Accessibility access, leaves it on the clipboard; returns
+    /// whether it was pasted.
+    fn paste(&mut self, text: &str) -> bool {
         if !paste::allowed(false) {
             paste::copy(text);
-            return self.notify("No Accessibility access: the text is on the clipboard, paste it with ⌘V.");
+            self.notify("No Accessibility access: the text is on the clipboard, paste it with ⌘V.");
+            return false;
         }
         self.clipboard = Some(paste::paste(text));
         self.after(RESTORE_AFTER, UserEvent::RestoreClipboard);
+        true
     }
 
     /// Whether the panel shows a session's live text: always a dictation's, a meeting's as the settings say.
@@ -744,6 +785,12 @@ impl App {
         let text = match session.kind {
             Kind::Dictation => session.tracks[0].text.so_far(),
             Kind::Meeting => session.merged(true),
+        };
+        // Until words come: whether the microphone is up yet.
+        let text = match text.trim() {
+            "" if session.tracks[0].hearing => "🔴 Listening — speak".to_owned(),
+            "" => "⏳ Opening the microphone…".to_owned(),
+            _ => text,
         };
         match &session.unsaved {
             Some(e) => self.overlay.show(&format!("⚠️ Not saved to disk: {e}\n\n{text}")),

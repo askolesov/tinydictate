@@ -6,7 +6,8 @@ dictation and voice-message transcription.
 
 **Dictation**
 - **⌘⇧S** starts dictating; **⌘⇧S** again stops, and the text is pasted where the cursor is.
-- **Esc** while dictating drops it (what was said stays saved).
+- **Esc** while dictating drops it (what was said stays saved); **Return** stops it, pastes and presses Return (sends a message in one go).
+- The panel says "Opening the microphone…" until the microphone delivers sound, then "Listening — speak".
 - The text appears in a panel at the bottom of the screen as you speak.
 - **Recent dictations** in the menu: the last 10, a click copies one to the clipboard.
 
