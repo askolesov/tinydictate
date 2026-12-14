@@ -788,8 +788,8 @@ impl App {
         };
         // Until words come: whether the microphone is up yet.
         let text = match text.trim() {
-            "" if session.tracks[0].hearing => "🔴 Listening — speak".to_owned(),
-            "" => "⏳ Opening the microphone…".to_owned(),
+            "" if session.tracks[0].hearing => "Listening…".to_owned(),
+            "" => "Opening the microphone…".to_owned(),
             _ => text,
         };
         match &session.unsaved {
