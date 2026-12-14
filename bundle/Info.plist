@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>tinydictate</string>
+	<key>CFBundleDisplayName</key>
+	<string>tinydictate</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.askolesov.tinydictate</string>
+	<key>CFBundleExecutable</key>
+	<string>tinydictate</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>13.0</string>
+	<key>LSUIElement</key>
+	<true/>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>tinydictate turns your speech into text on this Mac; the audio never leaves it.</string>
+</dict>
+</plist>
