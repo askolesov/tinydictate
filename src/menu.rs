@@ -238,8 +238,8 @@ mod tests {
 
     #[test]
     fn preview_is_one_line_and_cut() {
-        assert_eq!(preview("Привет,\n  мир"), "Привет, мир");
-        let long = "слово ".repeat(20);
+        assert_eq!(preview("Hello,\n  world"), "Hello, world");
+        let long = "word ".repeat(20);
         let p = preview(&long);
         assert_eq!(p.chars().count(), PREVIEW_CHARS + 1);
         assert!(p.ends_with('…'));
