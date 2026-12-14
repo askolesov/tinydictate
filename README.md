@@ -15,6 +15,7 @@ dictation and voice-message transcription.
   plays ("Them", through a Core Audio process tap; macOS 14.2+, asks for system audio access).
 - Each track is recognized live; when the meeting ends both are recognized again, whole, with full
   context, and merged by time into `transcript.md`: `[00:12:31] Me: …` / `[00:12:40] Them: …`.
+- While a meeting is transcribed again the menu bar icon turns amber and the menu shows how far it got.
 - **Settings → Show live text in meetings** turns the panel on or off, also mid-meeting.
 - If no word is recognized on either track for 5 minutes, the app asks whether the meeting has
   ended; "Keep recording" silences the question for 10 minutes. **Settings → Ask to stop when a meeting goes

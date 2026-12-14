@@ -93,6 +93,8 @@ enum UserEvent {
     },
     /// Time to see whether the meeting has gone quiet.
     QuietCheck(u64),
+    /// How far the full-context pass over a meeting has got, in percent.
+    FinalProgress(u32),
     /// A meeting's transcript is final: its folder, or why not.
     MeetingDone(Result<PathBuf, String>),
     RestoreClipboard,
@@ -164,6 +166,11 @@ struct App {
     recent_ids: Vec<MenuId>,
     overlay: Overlay,
     tray: TrayIcon,
+    menu: Menu,
+    /// The menu's first line while a meeting is transcribed again: how far it has got.
+    status_item: MenuItem,
+    /// How many meetings are being transcribed again.
+    transcribing: u32,
     dictation_item: MenuItem,
     meeting_item: MenuItem,
     live_item: CheckMenuItem,
@@ -269,8 +276,8 @@ impl App {
         menu.append(&quit_item).expect("menu");
 
         let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
-            .with_icon_templated(icon(false))
+            .with_menu(Box::new(menu.clone()))
+            .with_icon_templated(icon(IDLE))
             .with_tooltip("tinydictate: ⌘⇧S dictation, ⌘⇧M meeting")
             .build()
             .expect("menu bar item");
@@ -295,6 +302,9 @@ impl App {
             recent_ids: Vec::new(),
             overlay: Overlay::new(mtm),
             tray,
+            menu,
+            status_item: MenuItem::new("", false, None),
+            transcribing: 0,
             dictation_item,
             meeting_item,
             live_item,
@@ -354,13 +364,6 @@ impl App {
                 }
             }
             UserEvent::QuietCheck(session) => self.quiet_check(session),
-            UserEvent::MeetingDone(result) => match result {
-                Ok(dir) => {
-                    log::line(&format!("meeting transcript ready: {}", dir.display()));
-                    self.notify("Meeting transcript ready.");
-                }
-                Err(e) => self.notify(&format!("Meeting transcript: {e}. The live transcript is kept.")),
-            },
             UserEvent::RestoreClipboard => {
                 if let Some(before) = self.clipboard.take() {
                     paste::restore(before);
@@ -371,6 +374,27 @@ impl App {
                     self.overlay.hide();
                 }
             }
+            UserEvent::FinalProgress(percent) => {
+                self.status_item.set_text(format!("Transcribing the meeting… {percent}%"));
+            }
+            UserEvent::MeetingDone(result) => {
+                self.transcribing -= 1;
+                if self.transcribing == 0 {
+                    let _ = self.menu.remove(&self.status_item);
+                }
+                self.show_state();
+                self.meeting_done(result);
+            }
+        }
+    }
+
+    fn meeting_done(&mut self, result: Result<PathBuf, String>) {
+        match result {
+            Ok(dir) => {
+                log::line(&format!("meeting transcript ready: {}", dir.display()));
+                self.notify("Meeting transcript ready.");
+            }
+            Err(e) => self.notify(&format!("Meeting transcript: {e}. The live transcript is kept.")),
         }
     }
 
@@ -517,7 +541,7 @@ impl App {
                 self.dictation_item.set_enabled(false);
             }
         }
-        let _ = self.tray.set_icon(Some(icon(true)));
+        self.show_state();
     }
 
     /// Opens a track's device, feeding its recording (first, so the disk keeps pace) and its recognizer.
@@ -645,7 +669,7 @@ impl App {
         }
         let _ = self.hotkeys.unregister(self.cancel_key);
         self.overlay.hide();
-        let _ = self.tray.set_icon_templated(Some(icon(false)));
+        self.show_state();
         self.dictation_item.set_text("Start dictation");
         self.meeting_item.set_text("Start meeting recording");
         self.dictation_item.set_enabled(true);
@@ -692,7 +716,13 @@ impl App {
     }
 
     /// Recognizes a meeting's tracks again, whole, once their files are complete, and replaces the live transcript.
-    fn final_pass(&self, mut session: Session, models: Arc<Models>) {
+    fn final_pass(&mut self, mut session: Session, models: Arc<Models>) {
+        self.transcribing += 1;
+        if self.transcribing == 1 {
+            self.status_item.set_text("Transcribing the meeting… 0%");
+            let _ = self.menu.insert(&self.status_item, 0);
+        }
+        self.show_state();
         let langs = LANGUAGES[self.language].1;
         let proxy = self.proxy.clone();
         let threads: Vec<_> = session.tracks.iter_mut().filter_map(|t| t.wav_thread.take()).collect();
@@ -701,15 +731,27 @@ impl App {
             for t in threads {
                 let _ = t.join();
             }
-            let mut words = Vec::new();
-            for track in &session.tracks {
-                match wav::read(&track.wav_path) {
-                    Ok(audio) => words.push(recognizer::transcribe(&models, &audio, langs)),
-                    Err(e) => {
-                        let _ = proxy.send_event(UserEvent::MeetingDone(Err(e.to_string())));
-                        return;
-                    }
+            let audio: Result<Vec<Vec<f32>>, _> = session.tracks.iter().map(|t| wav::read(&t.wav_path)).collect();
+            let audio = match audio {
+                Ok(audio) => audio,
+                Err(e) => {
+                    let _ = proxy.send_event(UserEvent::MeetingDone(Err(e.to_string())));
+                    return;
                 }
+            };
+            let total = audio.iter().map(Vec::len).sum::<usize>().max(1) as f32 / audio::SAMPLE_RATE as f32;
+            let mut done = 0.0;
+            let mut shown = 0;
+            let mut words = Vec::new();
+            for track in &audio {
+                words.push(recognizer::transcribe(&models, track, langs, |at| {
+                    let percent = ((done + at) / total * 100.0) as u32;
+                    if percent != shown {
+                        shown = percent;
+                        let _ = proxy.send_event(UserEvent::FinalProgress(percent));
+                    }
+                }));
+                done += track.len() as f32 / audio::SAMPLE_RATE as f32;
             }
             let tracks: Vec<(&str, &[tinyasr::Word])> =
                 session.tracks.iter().zip(&words).map(|(t, w)| (t.speaker, w.as_slice())).collect();
@@ -789,6 +831,17 @@ impl App {
             Some(e) => self.overlay.show(&format!("⚠️ Not saved to disk: {e}\n\n{text}")),
             None => self.overlay.show(&text),
         }
+    }
+
+    /// Shows in the menu bar what the app is doing: recording, transcribing a meeting again, or nothing.
+    fn show_state(&self) {
+        let _ = if self.session.is_some() {
+            self.tray.set_icon(Some(icon(RECORDING)))
+        } else if self.transcribing > 0 {
+            self.tray.set_icon(Some(icon(TRANSCRIBING)))
+        } else {
+            self.tray.set_icon_templated(Some(icon(IDLE)))
+        };
     }
 
     /// Whether the panel shows a session's live text: always a dictation's, a meeting's as the settings say.
@@ -872,11 +925,16 @@ fn preview(text: &str) -> String {
     }
 }
 
-/// The menu bar icon: five bars of a sound wave; black for the menu bar to tint when idle, red while recording.
-fn icon(recording: bool) -> Icon {
+/// The menu bar icon's colors: black for the menu bar to tint (a template), red while recording, amber while a meeting
+/// is transcribed again.
+const IDLE: [u8; 4] = [0, 0, 0, 255];
+const RECORDING: [u8; 4] = [230, 50, 50, 255];
+const TRANSCRIBING: [u8; 4] = [235, 160, 20, 255];
+
+/// The menu bar icon: five bars of a sound wave.
+fn icon(color: [u8; 4]) -> Icon {
     const SIZE: usize = 36;
     const BARS: [f32; 5] = [0.35, 0.7, 1.0, 0.7, 0.35];
-    let color = if recording { [230, 50, 50, 255] } else { [0, 0, 0, 255] };
     let mut rgba = vec![0u8; SIZE * SIZE * 4];
     for (i, h) in BARS.iter().enumerate() {
         let x0 = 4 + i * 6;

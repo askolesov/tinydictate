@@ -84,9 +84,16 @@ pub fn live(
     tx
 }
 
-/// The words of a whole recording, by the full-context pass (it sees whole sentences: better than the live text).
-pub fn transcribe(models: &Models, audio: &[f32], langs: &[&str]) -> Vec<Word> {
-    Transcription::new(models, audio, langs, tinyasr::DEFAULT_BEAM).flatten().collect()
+/// The words of a whole recording, by the full-context pass (it sees whole sentences: better than the live text);
+/// `progress` is told how far it has got, in seconds of the recording.
+pub fn transcribe(models: &Models, audio: &[f32], langs: &[&str], mut progress: impl FnMut(f32)) -> Vec<Word> {
+    let mut pass = Transcription::new(models, audio, langs, tinyasr::DEFAULT_BEAM);
+    let mut words = Vec::new();
+    while let Some(piece) = pass.next() {
+        words.extend(piece);
+        progress(pass.position());
+    }
+    words
 }
 
 /// The number of performance cores (tinyasr runs best on the fastest cluster alone).
