@@ -19,7 +19,8 @@ for m in $MODELS; do
   # The models belong to the pinned commit: a new REV fetches them again. Unpacked to a temporary file first, so an
   # interrupted run never leaves a truncated model behind.
   if [ ! -f "models/$m" ] || [ "$(cat models/.rev 2>/dev/null)" != "$REV" ]; then
-    gunzip -c "vendor/tinyasr/models/$m.gz" > "models/$m.tmp" && mv "models/$m.tmp" "models/$m"
+    gunzip -c "vendor/tinyasr/models/$m.gz" > "models/$m.tmp" || exit 1
+    mv "models/$m.tmp" "models/$m"
   fi
 done
 echo "$REV" > models/.rev

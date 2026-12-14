@@ -44,7 +44,8 @@ enum UserEvent {
     HotKey(GlobalHotKeyEvent),
     Menu(MenuEvent),
     Engine(Update),
-    SaveFailed(String),
+    /// The dictation of this number can't be saved, and why.
+    SaveFailed(u64, String),
     RestoreClipboard,
     /// The microphone opened as this number went dead.
     MicDead(u64),
@@ -66,10 +67,16 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     engine: Sender<Command>,
     saver: Sender<Save>,
+    /// The recordings thread, waited for on quit so the last second of audio reaches the disk.
+    saver_thread: Option<std::thread::JoinHandle<()>>,
     hotkeys: GlobalHotKeyManager,
     toggle_key: HotKey,
     cancel_key: HotKey,
     state: State,
+    /// Counts the dictations: a late report about an ended one is told from the running one's by it.
+    dictation: u64,
+    /// When the running dictation started, as `14.12 18:05`, for the menu.
+    started: String,
     /// Counts the microphones opened, so that a dead one's late report is told from the current one's.
     mic_number: u64,
     /// Counts the messages shown, so that an old one's timer doesn't hide a newer one.
@@ -113,16 +120,19 @@ fn main() {
         let _ = p.send_event(UserEvent::Engine(u));
     });
     let p = proxy.clone();
-    let saver = recordings::spawn(move |e| {
-        let _ = p.send_event(UserEvent::SaveFailed(e));
+    let (saver, saver_thread) = recordings::spawn(move |dictation, e| {
+        let _ = p.send_event(UserEvent::SaveFailed(dictation, e));
     });
+    let mut saver_thread = Some(saver_thread);
 
     let mut app = None;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             // The menu bar item can only be made once the app is running.
-            Event::NewEvents(StartCause::Init) => app = Some(App::new(proxy.clone(), engine.clone(), saver.clone())),
+            Event::NewEvents(StartCause::Init) => {
+                app = Some(App::new(proxy.clone(), engine.clone(), saver.clone(), saver_thread.take()))
+            }
             Event::UserEvent(e) => {
                 if let Some(app) = app.as_mut() {
                     app.handle(e, control_flow);
@@ -144,7 +154,12 @@ fn models_dir() -> PathBuf {
 }
 
 impl App {
-    fn new(proxy: EventLoopProxy<UserEvent>, engine: Sender<Command>, saver: Sender<Save>) -> App {
+    fn new(
+        proxy: EventLoopProxy<UserEvent>,
+        engine: Sender<Command>,
+        saver: Sender<Save>,
+        saver_thread: Option<std::thread::JoinHandle<()>>,
+    ) -> App {
         let mtm = MainThreadMarker::new().expect("on the main thread");
         let toggle_key = HotKey::new(Some(TOGGLE_MODIFIERS), TOGGLE_KEY);
         let cancel_key = HotKey::new(None, Code::Escape);
@@ -188,10 +203,13 @@ impl App {
             proxy,
             engine,
             saver,
+            saver_thread,
             hotkeys,
             toggle_key,
             cancel_key,
             state: State::Idle,
+            dictation: 0,
+            started: String::new(),
             mic_number: 0,
             notice_number: 0,
             language: 0,
@@ -224,15 +242,15 @@ impl App {
             }
             UserEvent::HotKey(_) => {}
             UserEvent::Menu(e) => self.menu(e.id, control_flow),
-            UserEvent::Engine(Update::Text(text)) => {
-                if !matches!(self.state, State::Idle) {
+            UserEvent::Engine(Update::Text(dictation, text)) => {
+                if self.is_running(dictation) {
                     let _ = self.saver.send(Save::Text(text.clone()));
                     self.text = text;
                     self.show_text();
                 }
             }
-            UserEvent::Engine(Update::Final(text)) => {
-                if matches!(self.state, State::Finishing) {
+            UserEvent::Engine(Update::Final(dictation, text)) => {
+                if self.is_running(dictation) && matches!(self.state, State::Finishing) {
                     log::line(&format!("final: {} chars", text.chars().count()));
                     let _ = self.saver.send(Save::Text(text.clone()));
                     self.text = text.clone();
@@ -246,15 +264,19 @@ impl App {
                 log::line(&format!("recognizer: {e}"));
                 self.unavailable = Some(e);
             }
-            UserEvent::Engine(Update::Failed) => {
-                if !matches!(self.state, State::Idle) {
+            UserEvent::Engine(Update::Failed(dictation)) => {
+                if self.is_running(dictation) {
                     self.end_dictation();
                     self.notify("Распознавание сломалось. Запись и текст сохранены: меню → «Последние диктовки».");
                 }
             }
-            UserEvent::SaveFailed(e) => {
-                self.unsaved = Some(e);
-                self.show_text();
+            UserEvent::SaveFailed(dictation, e) => {
+                if self.is_running(dictation) {
+                    self.unsaved = Some(e);
+                    self.show_text();
+                } else {
+                    self.notify(&format!("Последняя диктовка не сохранилась до конца: {e}"));
+                }
             }
             UserEvent::RestoreClipboard => {
                 if let Some(before) = self.clipboard.take() {
@@ -291,7 +313,7 @@ impl App {
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::process::Command::new("open").arg(dir).spawn();
         } else if id == *self.quit_item.id() {
-            self.cancel();
+            self.quit();
             *control_flow = ControlFlow::Exit;
         } else if let Some(i) = self.language_items.iter().position(|item| item.id() == &id) {
             self.language = i;
@@ -317,10 +339,14 @@ impl App {
             return self.notify(&msg);
         }
         log::line(&format!("start, {:?}", LANGUAGES[self.language].1));
-        if self.engine.send(Command::Start(LANGUAGES[self.language].1.to_vec())).is_err() {
+        self.dictation += 1;
+        let langs = LANGUAGES[self.language].1.to_vec();
+        if self.engine.send(Command::Start { dictation: self.dictation, langs }).is_err() {
             return self.notify("Распознаватель остановился. Перезапустите tinydictate.");
         }
-        let _ = self.saver.send(Save::Start);
+        let _ = self.saver.send(Save::Start(self.dictation));
+        let t = log::local_time();
+        self.started = format!("{:02}.{:02} {:02}:{:02}", t.day, t.month, t.hour, t.minute);
         self.text.clear();
         self.unsaved = None;
         match self.open_mic() {
@@ -375,13 +401,28 @@ impl App {
         self.end_dictation();
     }
 
+    /// Whether a report about the dictation of this number is about the running one.
+    fn is_running(&self, dictation: u64) -> bool {
+        dictation == self.dictation && !matches!(self.state, State::Idle)
+    }
+
+    /// Before quitting: drops a running dictation, gives the clipboard back and lets the recordings reach the disk.
+    fn quit(&mut self) {
+        self.cancel();
+        if let Some(before) = self.clipboard.take() {
+            paste::restore(before);
+        }
+        let _ = self.saver.send(Save::Exit);
+        if let Some(thread) = self.saver_thread.take() {
+            let _ = thread.join();
+        }
+    }
+
     /// Closes the running dictation: its recording is finished, its text goes to the menu, the app goes idle.
     fn end_dictation(&mut self) {
         let _ = self.saver.send(Save::Finish);
         if !self.text.trim().is_empty() {
-            let t = log::local_time();
-            let when = format!("{:02}.{:02} {:02}:{:02}", t.day, t.month, t.hour, t.minute);
-            self.recent.insert(0, Saved { when, text: std::mem::take(&mut self.text) });
+            self.recent.insert(0, Saved { when: self.started.clone(), text: std::mem::take(&mut self.text) });
             self.recent.truncate(RECENT);
             self.show_recent();
         }

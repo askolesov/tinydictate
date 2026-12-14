@@ -6,7 +6,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
-use std::thread;
+use std::thread::{self, JoinHandle};
 
 use crate::audio::SAMPLE_RATE;
 use crate::log;
@@ -20,14 +20,16 @@ const TOO_SHORT: u32 = SAMPLE_RATE;
 
 /// What the app asks of the writer.
 pub enum Save {
-    /// A dictation starts.
-    Start,
+    /// A dictation starts; its number goes with a report of its failure.
+    Start(u64),
     /// 16 kHz mono audio of the dictation.
     Audio(Vec<f32>),
     /// The dictation's text so far, replacing the saved one.
     Text(String),
     /// The dictation is over.
     Finish,
+    /// The app quits: the thread finishes what it saves and ends.
+    Exit,
 }
 
 /// A saved dictation's text and when it started.
@@ -42,44 +44,52 @@ pub fn dir() -> PathBuf {
     log::home().join("Library/Application Support/tinydictate/recordings")
 }
 
-/// Starts the writer thread; `failed` is told when a dictation can't be saved (once per dictation).
-pub fn spawn(failed: impl Fn(String) + Send + 'static) -> Sender<Save> {
+/// Starts the writer thread; `failed` is told when a dictation can't be saved: its number and why (once per dictation).
+pub fn spawn(failed: impl Fn(u64, String) + Send + 'static) -> (Sender<Save>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let thread = thread::Builder::new()
         .name("recordings".into())
         .spawn(move || {
             let mut current: Option<Recording> = None;
-            let fail = |e: io::Error, current: &mut Option<Recording>| {
+            let mut dictation = 0;
+            let fail = |e: io::Error, current: &mut Option<Recording>, dictation: u64| {
                 *current = None;
                 log::line(&format!("saving the dictation: {e}"));
-                failed(e.to_string());
+                failed(dictation, e.to_string());
             };
             while let Ok(save) = rx.recv() {
                 match save {
-                    Save::Start => match Recording::start() {
-                        Ok(r) => current = Some(r),
-                        Err(e) => fail(e, &mut current),
+                    Save::Start(number) => match Recording::start() {
+                        Ok(r) => {
+                            current = Some(r);
+                            dictation = number;
+                        }
+                        Err(e) => fail(e, &mut current, number),
                     },
                     Save::Audio(pcm) => {
                         if let Some(Err(e)) = current.as_mut().map(|r| r.add_audio(&pcm)) {
-                            fail(e, &mut current);
+                            fail(e, &mut current, dictation);
                         }
                     }
                     Save::Text(text) => {
                         if let Some(Err(e)) = current.as_mut().map(|r| r.save_text(&text)) {
-                            fail(e, &mut current);
+                            fail(e, &mut current, dictation);
                         }
                     }
-                    Save::Finish => {
+                    Save::Finish | Save::Exit => {
+                        let exit = matches!(save, Save::Exit);
                         if let Some(Err(e)) = current.take().map(Recording::finish) {
-                            fail(e, &mut current);
+                            fail(e, &mut current, dictation);
+                        }
+                        if exit {
+                            return;
                         }
                     }
                 }
             }
         })
         .expect("start the recordings thread");
-    tx
+    (tx, thread)
 }
 
 /// The last `n` saved dictations with text, newest first.

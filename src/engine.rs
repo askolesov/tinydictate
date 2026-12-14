@@ -12,8 +12,9 @@ use crate::log;
 
 /// What the app asks of the recognizer.
 pub enum Command {
-    /// Start a dictation in these languages (codes of the model's).
-    Start(Vec<&'static str>),
+    /// Start a dictation, numbered by the app, in these languages (codes of the model's). One that arrives while a
+    /// dictation runs ends it.
+    Start { dictation: u64, langs: Vec<&'static str> },
     /// 16 kHz mono audio of the running dictation.
     Audio(Vec<f32>),
     /// End the dictation and give its final text.
@@ -22,16 +23,17 @@ pub enum Command {
     Cancel,
 }
 
-/// What the recognizer reports.
+/// What the recognizer reports, about the dictation of the number given (a late report of an ended dictation is told
+/// from the running one's by it).
 pub enum Update {
     /// The text so far, final and not yet final words together.
-    Text(String),
+    Text(u64, String),
     /// The dictation's final text.
-    Final(String),
+    Final(u64, String),
+    /// Recognition broke down in the dictation; the next one starts afresh.
+    Failed(u64),
     /// The models didn't load: no dictation can run.
     Unavailable(String),
-    /// Recognition broke down in the running dictation; the next one starts afresh.
-    Failed,
 }
 
 /// Starts the recognizer thread: it loads the models from `dir`, then serves commands.
@@ -48,11 +50,20 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
                 }
                 Err(e) => return report(Update::Unavailable(e)),
             };
-            while let Ok(cmd) = rx.recv() {
-                let Command::Start(langs) = cmd else { continue };
+            let mut next = None;
+            loop {
+                let (dictation, langs) = match next.take() {
+                    Some(start) => start,
+                    None => match rx.recv() {
+                        Ok(Command::Start { dictation, langs }) => (dictation, langs),
+                        Ok(_) => continue, // what is left of an ended dictation
+                        Err(_) => return,
+                    },
+                };
                 // A panic in the engine ends the dictation, not the thread: the next one gets a fresh session.
-                if panic::catch_unwind(AssertUnwindSafe(|| dictate(&models, &langs, &rx, &report))).is_err() {
-                    report(Update::Failed);
+                match panic::catch_unwind(AssertUnwindSafe(|| dictate(&models, dictation, &langs, &rx, &report))) {
+                    Ok(start) => next = start,
+                    Err(_) => report(Update::Failed(dictation)),
                 }
             }
         })
@@ -60,8 +71,14 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
     tx
 }
 
-/// Runs one dictation, until it is stopped or dropped.
-fn dictate(models: &Models, langs: &[&str], rx: &Receiver<Command>, report: &impl Fn(Update)) {
+/// Runs one dictation until it is stopped or dropped; returns the next dictation's start if one cut it short.
+fn dictate(
+    models: &Models,
+    dictation: u64,
+    langs: &[&str],
+    rx: &Receiver<Command>,
+    report: &impl Fn(Update),
+) -> Option<(u64, Vec<&'static str>)> {
     let start = Instant::now();
     let opt = Options { clock: Some(Box::new(move || start.elapsed().as_secs_f64())), ..Default::default() };
     let mut session = Session::new(models, langs, opt);
@@ -77,19 +94,20 @@ fn dictate(models: &Models, langs: &[&str], rx: &Receiver<Command>, report: &imp
                 }
                 let now = text.so_far();
                 if now != shown {
-                    report(Update::Text(now.clone()));
+                    report(Update::Text(dictation, now.clone()));
                     shown = now;
                 }
             }
             Command::Stop => {
                 text.apply(session.finish());
-                report(Update::Final(text.last()));
-                return;
+                report(Update::Final(dictation, text.last()));
+                return None;
             }
-            Command::Cancel => return,
-            Command::Start(_) => {}
+            Command::Cancel => return None,
+            Command::Start { dictation, langs } => return Some((dictation, langs)),
         }
     }
+    None
 }
 
 fn load(dir: &Path) -> Result<Models, String> {
