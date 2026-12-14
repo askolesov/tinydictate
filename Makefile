@@ -4,7 +4,7 @@ APP := dist/tinydictate.app
 
 app:
 	./scripts/fetch-engine.sh
-	cargo build --release
+	cargo build --release --locked
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/models
 	cp bundle/Info.plist $(APP)/Contents/

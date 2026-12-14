@@ -1,19 +1,19 @@
 //! The recognizer: one thread that owns the loaded models and turns audio into text.
 
+use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::mpsc::{self, Sender};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::Instant;
 
 use tinyasr::{Event, Files, Models, Options, Session, Word};
 
-use crate::history::Recording;
 use crate::log;
 
 /// What the app asks of the recognizer.
 pub enum Command {
     /// Start a dictation in these languages (codes of the model's).
-    Start(Vec<String>),
+    Start(Vec<&'static str>),
     /// 16 kHz mono audio of the running dictation.
     Audio(Vec<f32>),
     /// End the dictation and give its final text.
@@ -28,7 +28,10 @@ pub enum Update {
     Text(String),
     /// The dictation's final text.
     Final(String),
-    Error(String),
+    /// The models didn't load: no dictation can run.
+    Unavailable(String),
+    /// Recognition broke down in the running dictation; the next one starts afresh.
+    Failed,
 }
 
 /// Starts the recognizer thread: it loads the models from `dir`, then serves commands.
@@ -43,53 +46,13 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
                     log::line(&format!("models loaded: {:?}", m.langs()));
                     m
                 }
-                Err(e) => return report(Update::Error(e)),
+                Err(e) => return report(Update::Unavailable(e)),
             };
             while let Ok(cmd) = rx.recv() {
                 let Command::Start(langs) = cmd else { continue };
-                let langs: Vec<&str> = langs.iter().map(String::as_str).collect();
-                let start = Instant::now();
-                let opt = Options { clock: Some(Box::new(move || start.elapsed().as_secs_f64())), ..Default::default() };
-                let mut session = Session::new(&models, &langs, opt);
-                let mut text = Transcript::default();
-                let mut shown = String::new();
-                let mut saved = saving(Recording::start());
-                while let Ok(cmd) = rx.recv() {
-                    match cmd {
-                        Command::Audio(pcm) => {
-                            // Saved before it is recognized, so a crash in recognition keeps it.
-                            saved = saved.and_then(|mut r| saving(r.add_audio(&pcm).map(|_| r)));
-                            let t = Instant::now();
-                            text.apply(session.push(&pcm));
-                            let took = t.elapsed();
-                            if took.as_millis() > 200 {
-                                log::line(&format!("slow push: {} ms", took.as_millis()));
-                            }
-                            let now = text.so_far();
-                            if now != shown {
-                                saved = saved.and_then(|r| saving(r.save_text(&now).map(|_| r)));
-                                report(Update::Text(now.clone()));
-                                shown = now;
-                            }
-                        }
-                        Command::Stop => {
-                            text.apply(session.finish());
-                            let last = text.last();
-                            if let Some(r) = saved.take() {
-                                saving(r.save_text(&last).and_then(|_| r.finish()));
-                            }
-                            report(Update::Final(last));
-                            break;
-                        }
-                        // A dropped dictation is still saved as far as it went: Esc may have been pressed by mistake.
-                        Command::Cancel => {
-                            if let Some(r) = saved.take() {
-                                saving(r.finish());
-                            }
-                            break;
-                        }
-                        Command::Start(_) => {}
-                    }
+                // A panic in the engine ends the dictation, not the thread: the next one gets a fresh session.
+                if panic::catch_unwind(AssertUnwindSafe(|| dictate(&models, &langs, &rx, &report))).is_err() {
+                    report(Update::Failed);
                 }
             }
         })
@@ -97,9 +60,36 @@ pub fn spawn(dir: &Path, report: impl Fn(Update) + Send + 'static) -> Sender<Com
     tx
 }
 
-/// Keeps saving while it works; the first failure is logged and the dictation goes on unsaved.
-fn saving<T>(result: std::io::Result<T>) -> Option<T> {
-    result.map_err(|e| log::line(&format!("saving the dictation: {e}"))).ok()
+/// Runs one dictation, until it is stopped or dropped.
+fn dictate(models: &Models, langs: &[&str], rx: &Receiver<Command>, report: &impl Fn(Update)) {
+    let start = Instant::now();
+    let opt = Options { clock: Some(Box::new(move || start.elapsed().as_secs_f64())), ..Default::default() };
+    let mut session = Session::new(models, langs, opt);
+    let mut text = Transcript::default();
+    let mut shown = String::new();
+    while let Ok(cmd) = rx.recv() {
+        match cmd {
+            Command::Audio(pcm) => {
+                let t = Instant::now();
+                text.apply(session.push(&pcm));
+                if t.elapsed().as_millis() > 200 {
+                    log::line(&format!("slow push: {} ms", t.elapsed().as_millis()));
+                }
+                let now = text.so_far();
+                if now != shown {
+                    report(Update::Text(now.clone()));
+                    shown = now;
+                }
+            }
+            Command::Stop => {
+                text.apply(session.finish());
+                report(Update::Final(text.last()));
+                return;
+            }
+            Command::Cancel => return,
+            Command::Start(_) => {}
+        }
+    }
 }
 
 fn load(dir: &Path) -> Result<Models, String> {

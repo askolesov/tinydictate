@@ -31,6 +31,7 @@ impl Overlay {
             NSBackingStoreType::Buffered,
             false,
         );
+        // SAFETY: the panel is kept by `Overlay` for as long as it is used, so AppKit must not release it on close.
         unsafe { panel.setReleasedWhenClosed(false) };
         panel.setLevel(25); // NSStatusWindowLevel: above ordinary windows
         panel.setOpaque(false);

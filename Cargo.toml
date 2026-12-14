@@ -18,6 +18,5 @@ tinyasr = { path = "vendor/tinyasr" }
 tray-icon = "0.28.0"
 
 [profile.release]
-opt-level = 3
 lto = "thin"
 codegen-units = 1

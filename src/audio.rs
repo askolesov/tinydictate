@@ -5,18 +5,19 @@ use cpal::{SampleFormat, Stream};
 
 use crate::log;
 
-const RATE: f64 = 16_000.0;
+/// The sample rate of everything after the microphone: what tinyasr takes and the recordings keep.
+pub const SAMPLE_RATE: u32 = 16_000;
 
 /// How long the input may be exact zeros before it counts as dead: a live microphone always has some noise, but a
 /// Bluetooth headset whose voice link dropped (AirPods do, seconds after a quick re-open) delivers pure zeros.
-const DEAD_AFTER: usize = RATE as usize / 2;
+const DEAD_AFTER: usize = SAMPLE_RATE as usize / 2;
 
-/// Starts capturing; `send` gets each piece of 16 kHz mono audio, `dead` is called once if the input, once it has
-/// carried sound, turns to pure zeros (a link still coming up may start with zeros). Capture stops when the stream is
-/// dropped.
+/// Starts capturing; `send` gets each piece of 16 kHz mono audio. `dead` is called if the device reports an error, or
+/// if the input, once it has carried sound, turns to pure zeros (a link still coming up may start with zeros); it may
+/// be called more than once. Capture stops when the stream is dropped.
 pub fn capture(
     mut send: impl FnMut(Vec<f32>) + Send + 'static,
-    dead: impl FnOnce() + Send + 'static,
+    dead: impl Fn() + Clone + Send + 'static,
 ) -> Result<Stream, String> {
     let device = cpal::default_host().default_input_device().ok_or("no microphone")?;
     let supported = device.default_input_config().map_err(|e| e.to_string())?;
@@ -25,18 +26,17 @@ pub fn capture(
     }
     let config = supported.config();
     log::line(&format!(
-        "microphone: {}, {:?} Hz, {} ch, {:?}",
+        "microphone: {}, {} Hz, {} ch",
         device.description().map(|d| d.name().to_owned()).unwrap_or_default(),
         config.sample_rate,
         config.channels,
-        config.buffer_size
     ));
     let channels = config.channels as usize;
-    let mut down = Downsampler::new(config.sample_rate as f64 / RATE);
-    let mut meter = Meter::default();
+    let mut down = Downsampler::new(config.sample_rate as f64 / SAMPLE_RATE as f64);
     let mut zeros = 0;
     let mut heard = false;
-    let mut dead = Some(dead);
+    let on_error = dead.clone();
+    // The data callback runs on the audio thread: it must not block, so it only computes and hands on.
     let stream = device
         .build_input_stream(
             config,
@@ -45,7 +45,6 @@ pub fn capture(
                 for frame in data.chunks_exact(channels) {
                     down.push(frame.iter().sum::<f32>() / channels as f32, &mut out);
                 }
-                meter.add(&out);
                 if out.iter().all(|&x| x == 0.0) {
                     zeros += out.len();
                 } else {
@@ -53,16 +52,17 @@ pub fn capture(
                     heard = true;
                 }
                 if heard && zeros >= DEAD_AFTER {
-                    if let Some(dead) = dead.take() {
-                        log::line("microphone: input is pure zeros, the device dropped it");
-                        dead();
-                    }
+                    heard = false; // once per stretch of zeros
+                    dead();
                 }
                 if !out.is_empty() {
                     send(out);
                 }
             },
-            |e| log::line(&format!("microphone error: {e}")),
+            move |e| {
+                log::line(&format!("microphone error: {e}"));
+                on_error();
+            },
             None,
         )
         .map_err(|e| e.to_string())?;
@@ -96,25 +96,20 @@ impl Downsampler {
     }
 }
 
-/// Logs, once a second of audio, how much came and how loud it was (to tell silence from a dead stream).
-#[derive(Default)]
-struct Meter {
-    samples: usize,
-    energy: f64,
-    peak: f32,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl Meter {
-    fn add(&mut self, pcm: &[f32]) {
-        for &x in pcm {
-            self.energy += (x * x) as f64;
-            self.peak = self.peak.max(x.abs());
-        }
-        self.samples += pcm.len();
-        if self.samples >= RATE as usize {
-            let rms = (self.energy / self.samples as f64).sqrt();
-            log::line(&format!("audio: {} samples, rms {rms:.4}, peak {:.3}", self.samples, self.peak));
-            *self = Meter::default();
+    #[test]
+    fn downsampler_keeps_the_duration() {
+        for rate in [24_000.0, 44_100.0, 48_000.0] {
+            let mut down = Downsampler::new(rate / SAMPLE_RATE as f64);
+            let mut out = Vec::new();
+            for _ in 0..rate as usize {
+                down.push(0.5, &mut out);
+            }
+            assert!(out.len().abs_diff(SAMPLE_RATE as usize) <= 1, "{rate}: {}", out.len());
+            assert!(out.iter().all(|&x| (x - 0.5).abs() < 1e-6));
         }
     }
 }
