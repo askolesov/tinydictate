@@ -27,6 +27,15 @@ pub enum Source {
     System,
 }
 
+impl Source {
+    fn name(self) -> &'static str {
+        match self {
+            Source::Microphone => "microphone",
+            Source::System => "system audio",
+        }
+    }
+}
+
 /// A track's place in time: how many samples it holds against the time since it started. Audio lost on the way (a
 /// device dropped and reopened) is made up with silence, so a track stays in step with the clock, and two tracks of a
 /// meeting with each other.
@@ -83,10 +92,7 @@ pub fn capture(
     let config = supported.config();
     log::line(&format!(
         "{}: {}, {} Hz, {} ch",
-        match source {
-            Source::Microphone => "microphone",
-            Source::System => "system audio",
-        },
+        source.name(),
         device.description().map(|d| d.name().to_owned()).unwrap_or_default(),
         config.sample_rate,
         config.channels,
@@ -97,6 +103,7 @@ pub fn capture(
     let mut zeros = 0;
     let mut heard = false;
     let on_error = dead.clone();
+    let mut first = true;
     // The data callback runs on the audio thread: it must not block, so it only computes and hands on.
     let stream = device
         .build_input_stream(
@@ -108,6 +115,10 @@ pub fn capture(
                 }
                 if out.is_empty() {
                     return;
+                }
+                if first {
+                    first = false;
+                    log::line(&format!("{}: audio is coming", source.name()));
                 }
                 if watch_zeros {
                     if out.iter().all(|&x| x == 0.0) {

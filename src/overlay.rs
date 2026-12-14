@@ -74,11 +74,10 @@ impl Overlay {
         let fit = self.label.fittingSize();
         let inner = fit.height.min(MAX_HEIGHT - 2.0 * PADDING);
         let size = NSSize::new(WIDTH, inner + 2.0 * PADDING);
-        // Pinned to the bottom: when the text is taller than the panel, its first lines are the ones cut.
-        self.label.setFrame(NSRect::new(
-            NSPoint::new(PADDING, PADDING + inner - fit.height),
-            NSSize::new(WIDTH - 2.0 * PADDING, fit.height),
-        ));
+        // Pinned to the bottom (the y axis goes up): when the text is taller than the panel, its first lines are the
+        // ones cut, and the latest stay in view.
+        self.label
+            .setFrame(NSRect::new(NSPoint::new(PADDING, PADDING), NSSize::new(WIDTH - 2.0 * PADDING, fit.height)));
         let screen = NSScreen::mainScreen(self.mtm).map(|s| s.visibleFrame());
         let origin = match screen {
             Some(s) => NSPoint::new(s.origin.x + (s.size.width - WIDTH) / 2.0, s.origin.y + BOTTOM),

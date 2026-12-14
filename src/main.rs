@@ -140,8 +140,6 @@ struct Session {
     stopping: bool,
     /// Why the audio isn't being saved, if it isn't: the panel says so.
     unsaved: Option<String>,
-    /// The panel shows the live text (always for a dictation; for a meeting, as the menu says).
-    show_live: bool,
     last_speech: Instant,
     /// Not to ask "has the meeting ended?" before this.
     ask_after: Instant,
@@ -256,8 +254,9 @@ impl App {
         let menu = Menu::new();
         menu.append(&dictation_item).expect("menu");
         menu.append(&meeting_item).expect("menu");
-        menu.append(&live_item).expect("menu");
-        menu.append(&ask_item).expect("menu");
+        let settings = Submenu::new("Settings", true);
+        settings.append(&live_item).expect("menu");
+        settings.append(&ask_item).expect("menu");
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
         for item in &language_items {
             menu.append(item).expect("menu");
@@ -265,6 +264,7 @@ impl App {
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
         menu.append(&recent_menu).expect("menu");
         menu.append(&folder_item).expect("menu");
+        menu.append(&settings).expect("menu");
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
         menu.append(&quit_item).expect("menu");
 
@@ -393,8 +393,14 @@ impl App {
             }
         } else if let Some(i) = self.recent_ids.iter().position(|item| item == &id) {
             paste::copy(&self.recent[i].text);
+        } else if id == *self.live_item.id() {
+            // Takes effect at once, also mid-meeting.
+            match self.session.as_ref() {
+                Some(s) if s.kind == Kind::Meeting && !self.live_item.is_checked() => self.overlay.hide(),
+                _ => self.show_live(),
+            }
         }
-        // `live_item` and `ask_item` check themselves; they are read when they matter.
+        // `ask_item` checks itself; it is read at each quiet check.
     }
 
     /// A kind's hotkey: starts one when nothing runs, stops the running one if it is of that kind.
@@ -479,7 +485,6 @@ impl App {
             tracks,
             stopping: false,
             unsaved: None,
-            show_live: kind == Kind::Dictation || self.live_item.is_checked(),
             last_speech: started,
             ask_after: started,
         });
@@ -772,7 +777,7 @@ impl App {
 
     /// Shows the running session's text in the panel, under a warning if its audio isn't being saved.
     fn show_live(&self) {
-        let Some(session) = self.session.as_ref().filter(|s| s.show_live) else { return };
+        let Some(session) = self.session.as_ref().filter(|s| self.shows_live(s)) else { return };
         let text = match session.kind {
             Kind::Dictation => session.tracks[0].text.so_far(),
             Kind::Meeting => {
@@ -786,11 +791,16 @@ impl App {
         }
     }
 
+    /// Whether the panel shows a session's live text: always a dictation's, a meeting's as the settings say.
+    fn shows_live(&self, session: &Session) -> bool {
+        session.kind == Kind::Dictation || self.live_item.is_checked()
+    }
+
     /// A message in the panel while a session shows its text (the next text replaces it), or for a few seconds when
     /// none runs.
     fn overlay_message(&mut self, msg: &str) {
         match &self.session {
-            Some(s) if s.show_live => self.overlay.show(msg),
+            Some(s) if self.shows_live(s) => self.overlay.show(msg),
             Some(_) => {}
             None => self.notify(msg),
         }

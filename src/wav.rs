@@ -46,6 +46,9 @@ pub fn spawn(path: PathBuf, failed: impl FnOnce(String) + Send + 'static) -> (Se
                 let _ = fs::remove_file(&path);
                 return;
             }
+            if let Ok(w) = &writer {
+                log::line(&format!("{}: {:.1} s", path.display(), w.samples as f32 / SAMPLE_RATE as f32));
+            }
             if let Err(e) = writer.and_then(|mut w| w.write_header()) {
                 log::line(&format!("{}: {e}", path.display()));
                 failed(e.to_string());
