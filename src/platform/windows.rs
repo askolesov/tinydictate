@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 
-use global_hotkey::hotkey::Modifiers;
+use global_hotkey::hotkey::{Code, Modifiers};
 use tao::event_loop::EventLoop;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -28,11 +28,33 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::log::LocalTime;
 use crate::overlay::{BOTTOM, Look};
+use crate::shortcuts::Shortcut;
 
-/// The hotkeys' modifiers, Ctrl+Alt (Ctrl+Shift+M is Teams' mute, and Windows keeps most Win+ keys), and how the menu
-/// writes them.
-pub const MODIFIERS: Modifiers = Modifiers::CONTROL.union(Modifiers::ALT);
-pub const MODIFIERS_TITLE: &str = "Ctrl+Alt+";
+/// The hotkeys a dictation and a meeting can have, the defaults first (see `shortcuts`). Windows has no ⌘, and keeps
+/// Win+H for its own voice typing; Ctrl+Shift+M is Teams' mute, offered but not the default.
+pub const DICTATION_SHORTCUTS: [Shortcut; 5] = [
+    shortcut("ctrl+alt+d", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyD, "Ctrl+Alt+D"),
+    shortcut("ctrl+shift+d", Modifiers::CONTROL.union(Modifiers::SHIFT), Code::KeyD, "Ctrl+Shift+D"),
+    shortcut("ctrl+alt+space", Modifiers::CONTROL.union(Modifiers::ALT), Code::Space, "Ctrl+Alt+Space"),
+    shortcut("ctrl+shift+space", Modifiers::CONTROL.union(Modifiers::SHIFT), Code::Space, "Ctrl+Shift+Space"),
+    shortcut("ctrl+alt+s", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyS, "Ctrl+Alt+S"),
+];
+pub const MEETING_SHORTCUTS: [Shortcut; 5] = [
+    shortcut("ctrl+alt+m", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyM, "Ctrl+Alt+M"),
+    shortcut("ctrl+alt+r", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyR, "Ctrl+Alt+R"),
+    shortcut("ctrl+shift+m", Modifiers::CONTROL.union(Modifiers::SHIFT), Code::KeyM, "Ctrl+Shift+M"),
+    shortcut(
+        "ctrl+alt+shift+m",
+        Modifiers::CONTROL.union(Modifiers::ALT).union(Modifiers::SHIFT),
+        Code::KeyM,
+        "Ctrl+Alt+Shift+M",
+    ),
+    shortcut("ctrl+alt+t", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyT, "Ctrl+Alt+T"),
+];
+
+const fn shortcut(id: &'static str, modifiers: Modifiers, code: Code, title: &'static str) -> Shortcut {
+    Shortcut { id, modifiers, code, title }
+}
 /// Pasting needs no permission on Windows.
 pub const PASTE_PERMISSION: bool = false;
 /// The idle tray icon's color: grey, seen on a light taskbar and on a dark one.
@@ -86,8 +108,36 @@ pub fn performance_cores() -> usize {
     std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8))
 }
 
-pub fn open_folder(dir: &Path) {
-    let _ = Command::new("explorer").arg(dir).status();
+/// Opens a file in its app, or a folder in Explorer.
+pub fn open(path: &Path) {
+    let _ = Command::new("explorer").arg(path).status();
+}
+
+/// The Run entry that starts the app at login: its being there is the setting.
+const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
+
+fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).output()
+}
+
+pub fn opens_at_login() -> bool {
+    reg(&["query", RUN_KEY, "/v", "tinydictate"]).is_ok_and(|o| o.status.success())
+}
+
+/// Makes the app start at login, or not, through the current user's Run entry for the program where it is now.
+pub fn set_open_at_login(on: bool) -> Result<(), String> {
+    let out = if on {
+        let exe = app::running()?;
+        reg(&["add", RUN_KEY, "/v", "tinydictate", "/t", "REG_SZ", "/d", &format!("\"{}\"", exe.display()), "/f"])
+    } else {
+        reg(&["delete", RUN_KEY, "/v", "tinydictate", "/f"])
+    };
+    match out {
+        Ok(o) if o.status.success() || !on => Ok(()),
+        Ok(o) => Err(String::from_utf8_lossy(&o.stderr).trim().to_owned()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 fn wide(s: &str) -> Vec<u16> {

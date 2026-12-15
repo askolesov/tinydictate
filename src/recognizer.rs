@@ -13,8 +13,12 @@ use tinyasr::{Event, Files, Models, Options, Session, Transcription, Word};
 use crate::log;
 
 /// The languages one can speak in: their menu title and the model's codes.
+/// With one language the recognizer writes only in it; with two it decides between them for each stretch of speech
+/// (every full-context pass then runs in both: twice the work).
 pub const LANGUAGES: [(&str, &[&str]); 3] =
-    [("Russian", &["ru"]), ("English", &["en"]), ("Russian + English", &["ru", "en"])];
+    [("Russian", &["ru"]), ("English", &["en"]), ("Russian or English (auto)", &["ru", "en"])];
+/// The automatic choice in `LANGUAGES`: the default.
+pub const AUTO: usize = 2;
 
 /// What a live session is told.
 pub enum Command {

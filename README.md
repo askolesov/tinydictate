@@ -4,40 +4,74 @@ Dictation and meeting recording for macOS and Windows, recognized on the compute
 around [tinyasr](https://github.com/dkaraush/tinyasr), the on-device speech recognizer Telegram uses for dictation and
 voice-message transcription.
 
-The shortcuts below are the Mac's; on Windows ⌘⇧ is **Ctrl+Alt** (Ctrl+Alt+D, Ctrl+Alt+M: Ctrl+Shift+M is Teams'
-mute), and ⌘V is Ctrl+V.
+## The menu
+
+Top to bottom: what the app is doing, the two recordings, what a recording uses, what was recorded, then the
+settings.
+
+```
+Ready                                      what it is doing: Recording dictation · 0:42, Transcribing the meeting · 40%,
+                                           Downloading the model · 37%, Paste not allowed — Settings → Accessibility
+Start dictation                  ⌘⇧D
+Start meeting recording          ⌘⇧M
+Language: Russian or English ▸   Russian / English / Russian or English (auto)
+Microphone: AirPods ▸            System default (…) / each one connected
+Recent dictations ▸              the last 10, a click copies one; Show all
+Recent meetings ▸                the last 5, a click opens its transcript; Show all
+Settings ▸                       Shortcuts ▸ Dictation / Meeting, Live text ▸ Full / Compact / Off,
+                                 Ask to stop when a meeting goes quiet, Open at login, Accessibility (macOS), Model
+Updates ▸                        see Install and update
+Quit tinydictate
+```
+
+**Language.** One model knows Russian, English and Ukrainian. *Russian* or *English* makes it write only in that
+language (an English phrase in Russian comes out in Cyrillic); *Russian or English (auto)*, the default, lets it decide
+for each stretch of speech, not each word, at twice the work for the meeting's full-context pass.
+
+**Shortcuts** (Settings → Shortcuts), five to choose from for each, the default first; the two lists share none:
+
+| | macOS | Windows |
+|---|---|---|
+| Dictation | ⌘⇧D, ⌃⌥D, ⌥Space, ⌃⌥Space, ⌃⌥E | Ctrl+Alt+D, Ctrl+Shift+D, Ctrl+Alt+Space, Ctrl+Shift+Space, Ctrl+Alt+S |
+| Meeting | ⌘⇧M, ⌃⌥M, ⌃⌥R, ⌃⌥⌘M, ⌃⌥X | Ctrl+Alt+M, Ctrl+Alt+R, Ctrl+Shift+M (Teams' mute), Ctrl+Alt+Shift+M, Ctrl+Alt+T |
+
+Left out on macOS: ⌘⇧S and ⌘⇧R, which would take Save As and Reload from other apps. Below, ⌘⇧D and ⌘⇧M stand for
+whichever is chosen, and ⌘V is Ctrl+V on Windows.
+
+**Microphone.** The system's default one, or one by name; a chosen one that isn't connected is listed as such, and the
+default is used meanwhile. A change applies from the next recording.
+
+**Open at login** starts the app when you log in (a launch agent on macOS, the Run entry on Windows).
 
 **Dictation**
 - **⌘⇧D** starts dictating; **⌘⇧D** again stops, and the text is pasted where the cursor is.
-  **Settings → Dictation shortcut** switches it to **⌘⇧S**.
 - **Esc** while dictating drops it (what was said stays saved); **Return** stops it, pastes and presses Return
   (sends a message in one go).
-- **Recent dictations** in the menu: the last 10, a click copies one to the clipboard.
 
 **Meetings**
-- **⌘⇧M** starts and stops recording a meeting: two tracks, the microphone ("Me") and what the Mac
-  plays ("Them", through a Core Audio process tap; macOS 14.2+, asks for system audio access).
+- **⌘⇧M** starts and stops recording a meeting: two tracks, the microphone ("Me") and what the computer plays
+  ("Them"; on macOS through a Core Audio process tap, 14.2+, which asks for system audio access).
 - Each track is recognized live; when the meeting ends both are recognized again, whole, with full
   context, and merged by time into `transcript.md`: `[00:12:31] Me: …` / `[00:12:40] Them: …`.
   If the app quits (or crashes) while recording or before that pass ends, it runs at the next start. If the pass
   fails, the live transcript stays (its header says so) and the pass isn't tried again; if one track can't be read,
   the final transcript leaves it out and the live one is kept as `transcript-live.md`.
-- While a meeting is transcribed again the menu bar icon turns amber and the menu shows how far it got.
-- If I have spoken for 2 minutes and nothing was heard from what the Mac plays, the panel says so: system audio
-  recording is probably not allowed.
+- While a meeting is transcribed again the menu bar icon turns amber and the status line shows how far it got.
+- If I have spoken for 2 minutes and nothing was heard from what the computer plays, the panel says so.
 - If no word is recognized on either track for 5 minutes, the app asks whether the meeting has
   ended; "Keep recording" silences the question for 10 minutes. **Settings → Ask to stop when a meeting goes
   quiet** turns the question off, also mid-meeting.
 
 **The panel** at the bottom of the screen shows the text as it is recognized, for dictations and meetings: "Opening
 the microphone…" until the microphone delivers sound, then "Listening…", then the words. If the microphone gives no
-sound for 5 seconds, it says to check the Microphone permission.
-- **Settings → Show live text** turns the live text on or off, also mid-way; with it off, the red menu bar icon is
-  what shows that recording runs. Warnings ("Not saved to disk", a lost track) are shown either way.
-- **Settings → Compact live text** makes the panel about 2.5 times narrower and one line high: the end of what is
-  being said, enough to see that recognition runs. Messages still show whole. Also mid-way.
+sound for 5 seconds, it says to check the Microphone permission. **Settings → Live text**, also mid-way:
+- **Full**: the panel as described.
+- **Compact**: about 2.5 times narrower and one line high, the end of what is being said, enough to see that
+  recognition runs; messages still show whole.
+- **Off**: no live text; the red menu bar icon and the status line show that recording runs. Warnings ("Not saved to
+  disk", a lost track) are shown either way.
 
-Language: Russian, English, or both (menu). Model: `en-ru-uk` (63M parameters, ~40 MB).
+Model: `en-ru-uk` (63M parameters, ~40 MB).
 
 **The model** isn't in the app: the first start downloads it (36 MB) into `~/.tinydictate/models/`, from tinyasr's
 repository at the commit the engine is built from, each file checked against its SHA-256. While it downloads and
@@ -135,6 +169,7 @@ Settings looks allowed but isn't, and switching it off and on doesn't help; only
 | `src/settings.rs` | the settings chosen in the menu, kept in `settings.json` |
 | `src/meeting.rs` | a meeting's transcript file and its full-context pass |
 | `src/audio.rs` | the microphone or what the Mac plays (cpal), down to 16 kHz mono, kept in time |
+| `src/shortcuts.rs` | the hotkeys to choose from (the platforms' lists), kept in the settings by id |
 | `src/model.rs` | the model's download at the first start, and its load |
 | `src/update.rs` | updates: the releases on GitHub, channels, installing a newer or an older version |
 | `src/recognizer.rs` | the models and languages; a live tinyasr session per track; the pass over a file |

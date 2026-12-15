@@ -20,6 +20,7 @@ mod overlay;
 mod platform;
 mod recognizer;
 mod settings;
+mod shortcuts;
 mod transcript;
 mod update;
 mod wav;
@@ -39,12 +40,13 @@ use tray_icon::menu::MenuEvent;
 use audio::{Source, Timeline};
 use files::Saved;
 use meeting::{Header, LIVE, REDOING, SPEAKERS};
-use menu::{Action, MEETING_KEY, Tray, UpdatesView};
+use menu::{Action, Tray, UpdatesView};
 use model::Model;
 use overlay::Overlay;
-use platform::{MODIFIERS, MODIFIERS_TITLE, paste};
+use platform::paste;
 use recognizer::{Command, LANGUAGES, Update};
-use settings::{Settings, Shortcut};
+use settings::{Panel, Settings};
+use shortcuts::Shortcut;
 use transcript::Transcript;
 use update::Release;
 use wav::Wav;
@@ -55,8 +57,12 @@ const SUBMIT_AFTER: Duration = Duration::from_millis(100);
 const RESTORE_AFTER: Duration = Duration::from_millis(500);
 /// How long a message stays on screen.
 const NOTICE_FOR: Duration = Duration::from_secs(5);
-/// How often the menu looks whether the app has Accessibility access.
-const ACCESS_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// How often the menu's status line and Accessibility item are brought up to date (a recording's clock ticks in it).
+const TICK_EVERY: Duration = Duration::from_secs(1);
+/// Every how many ticks the microphones are listed again (one may have been plugged in).
+const MICROPHONES_EVERY: u64 = 5;
+/// How many past meetings the menu lists.
+const RECENT_MEETINGS: usize = 5;
 /// How often the releases are looked at, when the settings say so.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A microphone that has given no sound this long after the start is probably not allowed: the panel says so.
@@ -96,8 +102,8 @@ enum UserEvent {
         session: u64,
         track: usize,
     },
-    /// Look again whether the app has Accessibility access.
-    CheckAccess,
+    /// Time to bring the menu up to date: the status line's clock, Accessibility, the microphones.
+    Tick,
     /// The model's next step: downloaded, loaded, or failed.
     Model(Model),
     /// The releases on GitHub, or why they couldn't be listed.
@@ -210,7 +216,6 @@ struct App {
     /// The recognition models: until they are ready, nothing can be recorded.
     model: Model,
     hotkeys: GlobalHotKeyManager,
-    meeting_key: HotKey,
     cancel_key: HotKey,
     submit_key: HotKey,
     session: Option<Session>,
@@ -225,8 +230,16 @@ struct App {
     update_busy: bool,
     /// The newest release the panel has announced, not to announce it again.
     announced: Option<String>,
-    /// How many meetings are being transcribed again.
+    /// How many meetings are being transcribed again, and how far the latest has got.
     transcribing: u32,
+    transcribed_percent: u32,
+    /// Whether the app may paste (macOS asks for Accessibility).
+    paste_allowed: bool,
+    /// The microphones last listed, and the system's default one: the menu is redone when they change.
+    microphones: (Vec<String>, Option<String>),
+    ticks: u64,
+    /// The status line last shown, not to set the same text every tick.
+    status: String,
     /// Counts the messages shown, so that an old one's timer doesn't hide a newer one.
     notice_number: u64,
     /// A message is on the panel: the live text waits until its time is up.
@@ -262,6 +275,7 @@ fn main() {
             Event::UserEvent(e) => {
                 if let Some(app) = app.as_mut() {
                     app.handle(e, control_flow);
+                    app.show_status();
                 }
             }
             // Quit from the menu, the Dock, a logout: what runs is saved first.
@@ -278,14 +292,9 @@ fn main() {
 impl App {
     fn new(proxy: EventLoopProxy<UserEvent>) -> App {
         let settings = Settings::load();
-        let meeting_key = HotKey::new(Some(MODIFIERS), MEETING_KEY);
         let cancel_key = HotKey::new(None, Code::Escape);
         let submit_key = HotKey::new(None, Code::Enter);
         let hotkeys = GlobalHotKeyManager::new().expect("global hotkeys");
-        if let Err(e) = hotkeys.register(meeting_key) {
-            log::line(&format!("hotkey {MODIFIERS_TITLE}M: {e}"));
-        }
-        let dictation_key = hotkeys.register(dictation_key(settings.dictation_shortcut));
         if !paste::allowed(true) {
             log::line("no Accessibility access yet: the text will be left on the clipboard");
         }
@@ -293,7 +302,6 @@ impl App {
             proxy,
             model: Model::Loading,
             hotkeys,
-            meeting_key,
             cancel_key,
             submit_key,
             session: None,
@@ -303,33 +311,44 @@ impl App {
             update_busy: false,
             announced: None,
             transcribing: 0,
+            transcribed_percent: 0,
+            paste_allowed: true,
+            microphones: audio::microphones(),
+            ticks: 0,
+            status: String::new(),
             notice_number: 0,
             notice_showing: false,
             clipboard: None,
             recent: files::recent_dictations(RECENT),
-            overlay: Overlay::new(settings.compact),
+            overlay: Overlay::new(settings.panel == Panel::Compact),
             tray: Tray::new(&settings),
             settings,
         };
         app.tray.show_recent(&app.recent);
+        app.tray.show_meetings(&files::recent_meetings(RECENT_MEETINGS));
+        app.show_microphones();
+        // Each kind's hotkey; one that can't be had is said once, and another can be chosen.
+        for kind in [Kind::Dictation, Kind::Meeting] {
+            let shortcut = app.shortcut(kind);
+            if let Err(e) = app.hotkeys.register(shortcut.hotkey()) {
+                log::line(&format!("hotkey {}: {e}", shortcut.title));
+                app.notify(&format!("{} can't be used: {e}. Settings → Shortcuts has others.", shortcut.title));
+            }
+        }
         app.prepare_model();
         app.show_updates();
         if app.settings.check_updates {
             app.check_updates();
         }
         app.after(UPDATE_CHECK_EVERY, UserEvent::UpdateTick);
-        if let Err(e) = dictation_key {
-            let shortcut = app.settings.dictation_shortcut.title();
-            log::line(&format!("hotkey {shortcut}: {e}"));
-            app.notify(&format!("{shortcut} can't be used: {e}. Settings → Dictation shortcut has another."));
-        }
-        // Access is given in System Settings, outside the app: the menu looks every few seconds.
+        // Access is given in System Settings and microphones plugged in outside the app, and a recording's clock runs:
+        // the menu is brought up to date every second.
         let proxy = app.proxy.clone();
         std::thread::Builder::new()
-            .name("access check".into())
+            .name("tick".into())
             .spawn(move || {
-                while proxy.send_event(UserEvent::CheckAccess).is_ok() {
-                    std::thread::sleep(ACCESS_CHECK_EVERY);
+                while proxy.send_event(UserEvent::Tick).is_ok() {
+                    std::thread::sleep(TICK_EVERY);
                 }
             })
             .expect("start the access check");
@@ -457,9 +476,9 @@ impl App {
     fn handle(&mut self, event: UserEvent, control_flow: &mut ControlFlow) {
         match event {
             UserEvent::HotKey(e) if e.state == HotKeyState::Pressed => {
-                if e.id == dictation_key(self.settings.dictation_shortcut).id() {
+                if e.id == self.shortcut(Kind::Dictation).hotkey().id() {
                     self.toggle(Kind::Dictation);
-                } else if e.id == self.meeting_key.id() {
+                } else if e.id == self.shortcut(Kind::Meeting).hotkey().id() {
                     self.toggle(Kind::Meeting);
                 } else if e.id == self.cancel_key.id() {
                     self.cancel();
@@ -474,25 +493,37 @@ impl App {
             UserEvent::Menu(e) => match self.tray.action(&e.id) {
                 Some(Action::Dictation) => self.toggle(Kind::Dictation),
                 Some(Action::Meeting) => self.toggle(Kind::Meeting),
-                Some(Action::LiveText(on)) => {
-                    self.settings.live_text = on;
+                Some(Action::Panel(panel)) => {
+                    self.settings.panel = panel;
                     self.save_settings();
+                    self.tray.set_panel(panel);
+                    self.overlay.set_compact(panel == Panel::Compact);
                     if self.session.is_some() {
                         self.overlay.hide();
                         self.show_live();
                     }
                 }
-                Some(Action::Compact(on)) => {
-                    self.settings.compact = on;
-                    self.save_settings();
-                    self.overlay.set_compact(on);
-                    self.show_live();
-                }
                 Some(Action::AskToStop(on)) => {
                     self.settings.ask_to_stop_when_quiet = on;
                     self.save_settings();
+                    self.tray.set_ask_to_stop(on);
                 }
-                Some(Action::Shortcut(shortcut)) => self.set_dictation_shortcut(shortcut),
+                Some(Action::OpenAtLogin(on)) => {
+                    if let Err(e) = platform::set_open_at_login(on) {
+                        log::line(&format!("open at login: {e}"));
+                        self.notify(&format!("Can't change Open at login: {e}"));
+                    }
+                    self.tray.set_open_at_login(platform::opens_at_login());
+                }
+                Some(Action::Shortcut(kind, i)) => self.set_shortcut(kind, shortcuts::options(kind)[i]),
+                Some(Action::Microphone(name)) => {
+                    self.settings.microphone = name;
+                    self.save_settings();
+                    self.show_microphones();
+                    if self.session.is_some() {
+                        self.notify("The new microphone is used from the next recording.");
+                    }
+                }
                 Some(Action::RequestAccess) => paste::ask_again(),
                 Some(Action::CheckUpdates) => self.check_updates(),
                 Some(Action::AutoUpdates(on)) => {
@@ -517,11 +548,9 @@ impl App {
                     self.tray.set_language(i);
                 }
                 Some(Action::Recent(i)) => paste::copy(&self.recent[i].text),
-                Some(Action::OpenFolder) => {
-                    let dir = files::root();
-                    let _ = std::fs::create_dir_all(&dir);
-                    platform::open_folder(&dir);
-                }
+                Some(Action::RecentMeeting(path)) => platform::open(&path),
+                Some(Action::ShowDictations) => show_folder(&files::dictations()),
+                Some(Action::ShowMeetings) => show_folder(&files::meetings()),
                 Some(Action::Quit) => *control_flow = ControlFlow::Exit,
                 None => {}
             },
@@ -565,12 +594,13 @@ impl App {
                 }
             }
             UserEvent::QuietCheck(session) => self.quiet_check(session),
-            UserEvent::FinalProgress(percent) => self.tray.set_transcribing(Some(percent)),
+            UserEvent::FinalProgress(percent) => self.transcribed_percent = percent,
             UserEvent::MeetingDone(result) => {
                 self.transcribing -= 1;
                 if self.transcribing == 0 {
-                    self.tray.set_transcribing(None);
+                    self.tray.set_transcribing(false);
                 }
+                self.tray.show_meetings(&files::recent_meetings(RECENT_MEETINGS));
                 match result {
                     Ok(dir) => {
                         log::line(&format!("meeting transcript ready: {}", dir.display()));
@@ -584,7 +614,18 @@ impl App {
                     paste::restore(before);
                 }
             }
-            UserEvent::CheckAccess => self.tray.set_access(paste::allowed(false)),
+            UserEvent::Tick => {
+                self.paste_allowed = paste::allowed(false);
+                self.tray.set_access(self.paste_allowed);
+                self.ticks += 1;
+                if self.ticks.is_multiple_of(MICROPHONES_EVERY) {
+                    let found = audio::microphones();
+                    if found != self.microphones {
+                        self.microphones = found;
+                        self.show_microphones();
+                    }
+                }
+            }
             UserEvent::Model(model) => self.set_model(model),
             UserEvent::UpdatesChecked(result) => self.updates_checked(result),
             UserEvent::UpdateStep(step) => {
@@ -769,6 +810,7 @@ impl App {
         let proxy = self.proxy.clone();
         let stream = audio::capture(
             track.source,
+            self.settings.microphone.as_deref(),
             opened > 1,
             track.timeline.clone(),
             move |pcm| {
@@ -956,7 +998,8 @@ impl App {
         let Model::Ready(models) = &self.model else { return };
         let models = models.clone();
         self.transcribing += 1;
-        self.tray.set_transcribing(Some(0));
+        self.transcribed_percent = 0;
+        self.tray.set_transcribing(true);
         let p = self.proxy.clone();
         let progress = move |percent| {
             let _ = p.send_event(UserEvent::FinalProgress(percent));
@@ -1049,7 +1092,7 @@ impl App {
         if let Some(e) = &session.unsaved {
             return self.overlay.message(&format!("⚠️ Not saved to disk: {e}"));
         }
-        if !self.settings.live_text {
+        if self.settings.panel == Panel::Off {
             return;
         }
         let text = match session.kind {
@@ -1073,24 +1116,66 @@ impl App {
         self.after(NOTICE_FOR, UserEvent::HideNotice(self.notice_number));
     }
 
-    /// Makes `shortcut` start and stop dictations; if it can't be had, the one in use stays.
-    fn set_dictation_shortcut(&mut self, shortcut: Shortcut) {
-        let old = self.settings.dictation_shortcut;
+    /// The hotkey of a kind of recording, as the settings say.
+    fn shortcut(&self, kind: Kind) -> Shortcut {
+        match kind {
+            Kind::Dictation => shortcuts::find(kind, &self.settings.dictation_shortcut),
+            Kind::Meeting => shortcuts::find(kind, &self.settings.meeting_shortcut),
+        }
+    }
+
+    /// Makes `shortcut` start and stop the recordings of `kind`; if it can't be had, the one in use stays.
+    fn set_shortcut(&mut self, kind: Kind, shortcut: Shortcut) {
+        let old = self.shortcut(kind);
         if shortcut != old {
-            let _ = self.hotkeys.unregister(dictation_key(old));
-            match self.hotkeys.register(dictation_key(shortcut)) {
+            let _ = self.hotkeys.unregister(old.hotkey());
+            match self.hotkeys.register(shortcut.hotkey()) {
                 Ok(()) => {
-                    self.settings.dictation_shortcut = shortcut;
+                    let id = shortcut.id.to_owned();
+                    match kind {
+                        Kind::Dictation => self.settings.dictation_shortcut = id,
+                        Kind::Meeting => self.settings.meeting_shortcut = id,
+                    }
                     self.save_settings();
                 }
                 Err(e) => {
-                    log::line(&format!("hotkey {}: {e}", shortcut.title()));
-                    let _ = self.hotkeys.register(dictation_key(old));
-                    self.notify(&format!("{} can't be used: {e}", shortcut.title()));
+                    log::line(&format!("hotkey {}: {e}", shortcut.title));
+                    let _ = self.hotkeys.register(old.hotkey());
+                    self.notify(&format!("{} can't be used: {e}", shortcut.title));
                 }
             }
         }
-        self.tray.set_shortcut(self.settings.dictation_shortcut);
+        self.tray.set_shortcut(kind, self.shortcut(kind));
+    }
+
+    /// Lists the microphones last found in the menu, the chosen one checked.
+    fn show_microphones(&mut self) {
+        let (names, default) = &self.microphones;
+        self.tray.show_microphones(names, default.as_deref(), self.settings.microphone.as_deref());
+    }
+
+    /// The menu's first line: what the app is doing.
+    fn show_status(&mut self) {
+        let status = if let Some(s) = &self.session {
+            let what = if s.kind == Kind::Dictation { "dictation" } else { "meeting" };
+            format!("Recording {what} · {}", transcript::clock(s.started.elapsed().as_secs()))
+        } else if self.transcribing > 0 {
+            format!("Transcribing the meeting · {}%", self.transcribed_percent)
+        } else {
+            match &self.model {
+                Model::Downloading(p) => format!("Downloading the model · {p}%"),
+                Model::Loading => "Loading the model…".to_owned(),
+                Model::Failed(_) => "The model failed — Settings → Model".to_owned(),
+                Model::Ready(_) if platform::PASTE_PERMISSION && !self.paste_allowed => {
+                    "Paste not allowed — Settings → Accessibility".to_owned()
+                }
+                Model::Ready(_) => "Ready".to_owned(),
+            }
+        };
+        if status != self.status {
+            self.tray.set_status(&status);
+            self.status = status;
+        }
     }
 
     fn save_settings(&self) {
@@ -1117,7 +1202,8 @@ fn fail_text(e: &str) -> String {
     if e.starts_with("downloading") { format!("didn't download ({e})") } else { format!("didn't load ({e})") }
 }
 
-/// The hotkey of a dictation shortcut.
-fn dictation_key(shortcut: Shortcut) -> HotKey {
-    HotKey::new(Some(MODIFIERS), shortcut.code())
+/// Opens one of the app's folders, made first if nothing was saved there yet.
+fn show_folder(dir: &std::path::Path) {
+    let _ = std::fs::create_dir_all(dir);
+    platform::open(dir);
 }

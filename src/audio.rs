@@ -1,4 +1,5 @@
-//! Audio in: the microphone, or what the Mac plays (the other side of a call), as 16 kHz mono on a track's timeline.
+//! Audio in: the microphone, or what the computer plays (the other side of a call), as 16 kHz mono on a track's
+//! timeline; and the microphones there are to choose from.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -73,6 +74,7 @@ impl Timeline {
 /// It may be called more than once. Capture stops when the stream is dropped.
 pub fn capture(
     source: Source,
+    microphone: Option<&str>,
     reopened: bool,
     timeline: Arc<Timeline>,
     mut send: impl FnMut(Vec<f32>) + Send + 'static,
@@ -81,8 +83,11 @@ pub fn capture(
 ) -> Result<Stream, String> {
     let host = cpal::default_host();
     let (device, supported) = match source {
+        // The microphone chosen, while it is connected; else the system's default one.
         Source::Microphone => {
-            let device = host.default_input_device().ok_or("no microphone")?;
+            let chosen = microphone
+                .and_then(|name| host.input_devices().ok()?.find(|d| device_name(d).as_deref() == Some(name)));
+            let device = chosen.or_else(|| host.default_input_device()).ok_or("no microphone")?;
             let config = device.default_input_config().map_err(|e| e.to_string())?;
             (device, config)
         }
@@ -156,6 +161,19 @@ pub fn capture(
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
+}
+
+/// The microphones connected now, by name, and which of them is the system's default.
+pub fn microphones() -> (Vec<String>, Option<String>) {
+    let host = cpal::default_host();
+    let mut names: Vec<String> =
+        host.input_devices().map(|ds| ds.filter_map(|d| device_name(&d)).collect()).unwrap_or_default();
+    names.dedup();
+    (names, host.default_input_device().and_then(|d| device_name(&d)))
+}
+
+fn device_name(device: &cpal::Device) -> Option<String> {
+    device.description().ok().map(|d| d.name().to_owned())
 }
 
 /// Lowers the sample rate by averaging the input over each output sample's period.

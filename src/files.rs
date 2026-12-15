@@ -16,6 +16,16 @@ pub struct Saved {
     pub text: String,
 }
 
+/// A past meeting, for the menu: when it started, how long it was (from its transcript), and what opens it.
+pub struct SavedMeeting {
+    /// The start, as `14.12 18:05`.
+    pub when: String,
+    /// As `00:42:10`, if the transcript says.
+    pub duration: Option<String>,
+    /// Its transcript, or its folder if it has none.
+    pub open: PathBuf,
+}
+
 /// A dictation's files.
 pub struct Dictation {
     pub wav: PathBuf,
@@ -47,6 +57,14 @@ pub fn root() -> PathBuf {
     crate::platform::home().join(".tinydictate")
 }
 
+pub fn dictations() -> PathBuf {
+    root().join("dictations")
+}
+
+pub fn meetings() -> PathBuf {
+    root().join("meetings")
+}
+
 pub fn models() -> PathBuf {
     root().join("models")
 }
@@ -57,7 +75,7 @@ pub fn settings() -> PathBuf {
 
 /// Makes room for a new dictation named `name` (a start time, as `2026-12-14 18-05-49`) and returns its files.
 pub fn new_dictation(name: &str) -> io::Result<Dictation> {
-    let dir = root().join("dictations");
+    let dir = dictations();
     fs::create_dir_all(&dir)?;
     let names = dictation_names(&dir)?;
     for old in &names[..(names.len() + 1).saturating_sub(KEEP)] {
@@ -70,7 +88,7 @@ pub fn new_dictation(name: &str) -> io::Result<Dictation> {
 
 /// Creates a new meeting's folder, named `name`, and returns its files.
 pub fn new_meeting(name: &str) -> io::Result<Meeting> {
-    let dir = root().join("meetings");
+    let dir = meetings();
     fs::create_dir_all(&dir)?;
     let path = unused(&dir, name, Path::exists);
     fs::create_dir(&path)?;
@@ -79,7 +97,7 @@ pub fn new_meeting(name: &str) -> io::Result<Meeting> {
 
 /// The meetings whose transcript has one of `lines`, whole.
 pub fn meetings_marked(lines: &[String]) -> Vec<Meeting> {
-    let Ok(entries) = fs::read_dir(root().join("meetings")) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(meetings()) else { return Vec::new() };
     entries
         .filter_map(|e| Some(Meeting::at(e.ok()?.path())))
         .filter(|m| fs::read_to_string(&m.transcript).is_ok_and(|t| t.lines().any(|l| lines.iter().any(|m| m == l))))
@@ -98,7 +116,7 @@ pub fn write_text(path: &Path, text: &str) -> io::Result<()> {
 
 /// The last `n` saved dictations with text, newest first.
 pub fn recent_dictations(n: usize) -> Vec<Saved> {
-    let dir = root().join("dictations");
+    let dir = dictations();
     let mut names = dictation_names(&dir).unwrap_or_default();
     names.reverse();
     names
@@ -106,6 +124,26 @@ pub fn recent_dictations(n: usize) -> Vec<Saved> {
         .filter_map(|name| {
             let text = fs::read_to_string(dir.join(format!("{name}.txt"))).ok()?;
             (!text.trim().is_empty()).then_some(Saved { when: when(&name)?, text })
+        })
+        .take(n)
+        .collect()
+}
+
+/// The last `n` meetings, newest first.
+pub fn recent_meetings(n: usize) -> Vec<SavedMeeting> {
+    let Ok(entries) = fs::read_dir(meetings()) else { return Vec::new() };
+    let mut names: Vec<String> = entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+    names.sort();
+    names
+        .into_iter()
+        .rev()
+        .filter_map(|name| {
+            let m = Meeting::at(meetings().join(&name));
+            let text = fs::read_to_string(&m.transcript).ok();
+            let duration =
+                text.as_deref().and_then(|t| t.lines().find_map(|l| l.strip_prefix("- Duration: ").map(str::to_owned)));
+            let open = if text.is_some() { m.transcript } else { m.dir };
+            Some(SavedMeeting { when: when(&name)?, duration, open })
         })
         .take(n)
         .collect()

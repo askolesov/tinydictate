@@ -1,20 +1,24 @@
-//! The menu bar item: its icon, which says what the app is doing, and its menu.
+//! The menu bar item: its icon, which says what the app is doing, and its menu. Top to bottom: what the app is doing;
+//! the two recordings; what a recording uses (language, microphone); what was recorded; then Settings and Updates.
+//!
+//! The menu only shows: a click reports what was asked for (`Action`), and the app, which holds the settings, shows the
+//! result through the setters (`set_language`, `set_shortcut`, …), so every group of choices is kept the same way.
 
-use global_hotkey::hotkey::Code;
+use std::path::PathBuf;
+
 use tray_icon::menu::accelerator::Accelerator;
-use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::menu::{CheckMenuItem, IsMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::Kind;
-use crate::files::Saved;
+use crate::files::{Saved, SavedMeeting};
 use crate::model::Model;
-use crate::platform::{self, MODIFIERS, MODIFIERS_TITLE};
+use crate::platform;
 use crate::recognizer::LANGUAGES;
-use crate::settings::{Settings, Shortcut};
+use crate::settings::{Panel, Settings};
+use crate::shortcuts::{self, Shortcut};
 use crate::update::{self, Channel};
 
-/// ⌘⇧M (Ctrl+Alt+M on Windows) starts and stops a meeting recording.
-pub const MEETING_KEY: Code = Code::KeyM;
 /// How much of a past dictation its menu item shows.
 const PREVIEW_CHARS: usize = 50;
 
@@ -25,17 +29,27 @@ const TRANSCRIBING: [u8; 4] = [235, 160, 20, 255];
 const PREPARING: [u8; 4] = [40, 120, 230, 255];
 
 /// What a click in the menu asks for.
+#[derive(Clone)]
 pub enum Action {
     Dictation,
     Meeting,
-    /// "Show live text" switched on or off.
-    LiveText(bool),
-    /// "Compact live text" switched on or off.
-    Compact(bool),
+    /// The `i`th of `LANGUAGES`.
+    Language(usize),
+    /// A microphone by name; none for the system's default.
+    Microphone(Option<String>),
+    /// Copy the recent dictation of this index.
+    Recent(usize),
+    /// Open a recent meeting's transcript.
+    RecentMeeting(PathBuf),
+    ShowDictations,
+    ShowMeetings,
+    /// A kind of recording's hotkey: the `i`th of its options.
+    Shortcut(Kind, usize),
+    Panel(Panel),
     /// "Ask to stop when a meeting goes quiet" switched on or off.
     AskToStop(bool),
-    /// A dictation shortcut chosen; shown once `set_shortcut` says it is in use.
-    Shortcut(Shortcut),
+    /// "Open at login" switched on or off.
+    OpenAtLogin(bool),
     /// Ask for Accessibility access again.
     RequestAccess,
     /// Try again to download and load the model.
@@ -44,41 +58,38 @@ pub enum Action {
     CheckUpdates,
     /// "Check automatically" switched on or off.
     AutoUpdates(bool),
-    /// An update channel chosen; shown once the updates are shown again.
     Channel(Channel),
     /// Install this version, newer or older.
     Install(String),
-    /// The `i`th of `LANGUAGES` chosen; shown by `set_language`.
-    Language(usize),
-    /// Copy the recent dictation of this index.
-    Recent(usize),
-    OpenFolder,
     Quit,
 }
 
 pub struct Tray {
     tray: TrayIcon,
-    menu: Menu,
-    /// The menu's first line while meetings are transcribed again: how far it has got.
+    /// The first line: what the app is doing.
     status_item: MenuItem,
     dictation_item: MenuItem,
     meeting_item: MenuItem,
-    shortcut_items: Vec<CheckMenuItem>,
-    /// Whether the app may paste (Accessibility access); a click asks for it when not.
+    language_menu: Submenu,
+    language_items: Vec<CheckMenuItem>,
+    microphone_menu: Submenu,
+    recent_menu: Submenu,
+    meetings_menu: Submenu,
+    dictation_shortcut_items: Vec<CheckMenuItem>,
+    meeting_shortcut_items: Vec<CheckMenuItem>,
+    panel_items: Vec<CheckMenuItem>,
+    ask_item: CheckMenuItem,
+    login_item: CheckMenuItem,
+    /// Whether the app may paste (Accessibility access, macOS); a click asks for it when not.
     access_item: MenuItem,
     /// Where the model stands; a click tries again when it failed.
     model_item: MenuItem,
-    live_item: CheckMenuItem,
-    compact_item: CheckMenuItem,
-    ask_item: CheckMenuItem,
-    language_items: Vec<CheckMenuItem>,
-    recent_menu: Submenu,
-    recent_ids: Vec<MenuId>,
     updates_menu: Submenu,
-    /// The items of the updates menu that act, rebuilt with it.
-    update_ids: Vec<(MenuId, Action)>,
-    folder_item: MenuItem,
-    quit_item: MenuItem,
+    /// The items that act, with what they ask for: the fixed ones, and those of the menus rebuilt as things change.
+    actions: Vec<(MenuId, Action)>,
+    rebuilt: Vec<(MenuId, Action)>,
+    /// The parts of `rebuilt` each rebuilt menu owns, to replace only its own.
+    owners: Vec<(MenuId, &'static str)>,
     /// What is recording, if anything.
     running: Option<Kind>,
     transcribing: bool,
@@ -89,131 +100,159 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// The menu, showing these settings. The clicks report the settings' new values, but the app holds them.
+    /// The menu, showing these settings.
     pub fn new(settings: &Settings) -> Tray {
-        let shortcut = settings.dictation_shortcut;
-        let dictation_item = MenuItem::new("Start dictation", true, Some(Accelerator::new(MODIFIERS, shortcut.code())));
-        let meeting_item =
-            MenuItem::new("Start meeting recording", true, Some(Accelerator::new(MODIFIERS, MEETING_KEY)));
-        let shortcut_items: Vec<CheckMenuItem> =
-            Shortcut::ALL.iter().map(|s| CheckMenuItem::new(s.title(), true, *s == shortcut, None)).collect();
-        let live_item = CheckMenuItem::new("Show live text", true, settings.live_text, None);
-        let compact_item = CheckMenuItem::new("Compact live text", true, settings.compact, None);
+        let mut actions = Vec::new();
+        let mut act = |item: &dyn IsMenuItem, action: Action| actions.push((item.id().clone(), action));
+
+        let status_item = MenuItem::new("Starting…", false, None);
+        let dictation_item = MenuItem::new("Start dictation", false, None);
+        let meeting_item = MenuItem::new("Start meeting recording", false, None);
+        act(&dictation_item, Action::Dictation);
+        act(&meeting_item, Action::Meeting);
+
+        let language_menu = Submenu::new("Language", true);
+        let language_items: Vec<CheckMenuItem> =
+            LANGUAGES.iter().map(|(title, _)| CheckMenuItem::new(*title, true, false, None)).collect();
+        for (i, item) in language_items.iter().enumerate() {
+            act(item, Action::Language(i));
+            language_menu.append(item).expect("menu");
+        }
+        let microphone_menu = Submenu::new("Microphone", true);
+        let recent_menu = Submenu::new("Recent dictations", true);
+        let meetings_menu = Submenu::new("Recent meetings", true);
+
+        let shortcut_items = |kind: Kind, act: &mut dyn FnMut(&dyn IsMenuItem, Action)| -> Vec<CheckMenuItem> {
+            let items: Vec<CheckMenuItem> =
+                shortcuts::options(kind).iter().map(|s| CheckMenuItem::new(s.title, true, false, None)).collect();
+            for (i, item) in items.iter().enumerate() {
+                act(item, Action::Shortcut(kind, i));
+            }
+            items
+        };
+        let dictation_shortcut_items = shortcut_items(Kind::Dictation, &mut act);
+        let meeting_shortcut_items = shortcut_items(Kind::Meeting, &mut act);
+        let shortcuts_menu = Submenu::new("Shortcuts", true);
+        for (title, items) in [("Dictation", &dictation_shortcut_items), ("Meeting", &meeting_shortcut_items)] {
+            let menu = Submenu::new(title, true);
+            for item in items {
+                menu.append(item).expect("menu");
+            }
+            shortcuts_menu.append(&menu).expect("menu");
+        }
+        let panel_menu = Submenu::new("Live text", true);
+        let panel_items: Vec<CheckMenuItem> =
+            Panel::ALL.iter().map(|p| CheckMenuItem::new(p.title(), true, false, None)).collect();
+        for (p, item) in Panel::ALL.into_iter().zip(&panel_items) {
+            act(item, Action::Panel(p));
+            panel_menu.append(item).expect("menu");
+        }
         let ask_item =
             CheckMenuItem::new("Ask to stop when a meeting goes quiet", true, settings.ask_to_stop_when_quiet, None);
-        let language = settings.language_index();
-        let language_items: Vec<CheckMenuItem> = LANGUAGES
-            .iter()
-            .enumerate()
-            .map(|(i, (title, _))| CheckMenuItem::new(*title, true, i == language, None))
-            .collect();
-        let recent_menu = Submenu::new("Recent dictations", true);
-        let updates_menu = Submenu::new("Updates", true);
-        let folder_item = MenuItem::new("Open tinydictate folder", true, None);
-        let quit_item = MenuItem::new("Quit", true, None);
-        let shortcut_menu = Submenu::new("Dictation shortcut", true);
-        for item in &shortcut_items {
-            shortcut_menu.append(item).expect("menu");
-        }
+        let login_item = CheckMenuItem::new("Open at login", true, platform::opens_at_login(), None);
         let access_item = MenuItem::new("Accessibility", false, None);
         let model_item = MenuItem::new("Model", false, None);
+        act(&access_item, Action::RequestAccess);
+        act(&model_item, Action::RetryModel);
         let settings_menu = Submenu::new("Settings", true);
-        settings_menu.append(&model_item).expect("menu");
+        settings_menu.append(&shortcuts_menu).expect("menu");
+        settings_menu.append(&panel_menu).expect("menu");
+        settings_menu.append(&ask_item).expect("menu");
+        settings_menu.append(&login_item).expect("menu");
+        settings_menu.append(&PredefinedMenuItem::separator()).expect("menu");
         // Only macOS asks the person to let the app paste.
         if platform::PASTE_PERMISSION {
             settings_menu.append(&access_item).expect("menu");
         }
-        settings_menu.append(&PredefinedMenuItem::separator()).expect("menu");
-        settings_menu.append(&shortcut_menu).expect("menu");
-        settings_menu.append(&PredefinedMenuItem::separator()).expect("menu");
-        settings_menu.append(&live_item).expect("menu");
-        settings_menu.append(&compact_item).expect("menu");
-        settings_menu.append(&ask_item).expect("menu");
+        settings_menu.append(&model_item).expect("menu");
+
+        let updates_menu = Submenu::new("Updates", true);
+        let quit_item = MenuItem::new("Quit tinydictate", true, None);
+        act(&quit_item, Action::Quit);
 
         let menu = Menu::new();
-        menu.append(&dictation_item).expect("menu");
-        menu.append(&meeting_item).expect("menu");
-        menu.append(&PredefinedMenuItem::separator()).expect("menu");
-        for item in &language_items {
+        let separator = || PredefinedMenuItem::separator();
+        let items: [&dyn IsMenuItem; 15] = [
+            &status_item,
+            &separator(),
+            &dictation_item,
+            &meeting_item,
+            &separator(),
+            &language_menu,
+            &microphone_menu,
+            &separator(),
+            &recent_menu,
+            &meetings_menu,
+            &separator(),
+            &settings_menu,
+            &updates_menu,
+            &separator(),
+            &quit_item,
+        ];
+        for item in items {
             menu.append(item).expect("menu");
         }
-        menu.append(&PredefinedMenuItem::separator()).expect("menu");
-        menu.append(&recent_menu).expect("menu");
-        menu.append(&folder_item).expect("menu");
-        menu.append(&settings_menu).expect("menu");
-        menu.append(&updates_menu).expect("menu");
-        menu.append(&PredefinedMenuItem::separator()).expect("menu");
-        menu.append(&quit_item).expect("menu");
 
         let tray = TrayIconBuilder::new()
-            .with_menu(Box::new(menu.clone()))
+            .with_menu(Box::new(menu))
             .with_icon(icon(platform::IDLE_ICON))
-            .with_tooltip(tooltip(shortcut))
+            .with_tooltip("tinydictate")
             .build()
             .expect("menu bar item");
         let tray = Tray {
             tray,
-            menu,
-            status_item: MenuItem::new("", false, None),
+            status_item,
             dictation_item,
             meeting_item,
-            shortcut_items,
+            language_menu,
+            language_items,
+            microphone_menu,
+            recent_menu,
+            meetings_menu,
+            dictation_shortcut_items,
+            meeting_shortcut_items,
+            panel_items,
+            ask_item,
+            login_item,
             access_item,
             model_item,
-            live_item,
-            compact_item,
-            ask_item,
-            language_items,
-            recent_menu,
-            recent_ids: Vec::new(),
             updates_menu,
-            update_ids: Vec::new(),
-            folder_item,
-            quit_item,
+            actions,
+            rebuilt: Vec::new(),
+            owners: Vec::new(),
             running: None,
             transcribing: false,
             model_ready: false,
             preparing: false,
         };
+        tray.set_language(settings.language_index());
+        tray.set_panel(settings.panel);
+        for kind in [Kind::Dictation, Kind::Meeting] {
+            let id = match kind {
+                Kind::Dictation => &settings.dictation_shortcut,
+                Kind::Meeting => &settings.meeting_shortcut,
+            };
+            tray.set_shortcut(kind, shortcuts::find(kind, id));
+        }
         tray.show_icon();
         tray
     }
 
-    /// What a click on the menu item `id` asks for.
+    /// What a click on the menu item `id` asks for. A check item flips itself when clicked: the settings' own
+    /// switches report their new value.
     pub fn action(&self, id: &MenuId) -> Option<Action> {
-        if id == self.dictation_item.id() {
-            Some(Action::Dictation)
-        } else if id == self.meeting_item.id() {
-            Some(Action::Meeting)
-        } else if id == self.live_item.id() {
-            Some(Action::LiveText(self.live_item.is_checked()))
-        } else if id == self.compact_item.id() {
-            Some(Action::Compact(self.compact_item.is_checked()))
-        } else if id == self.ask_item.id() {
-            Some(Action::AskToStop(self.ask_item.is_checked()))
-        } else if id == self.access_item.id() {
-            Some(Action::RequestAccess)
-        } else if id == self.model_item.id() {
-            Some(Action::RetryModel)
-        } else if let Some(i) = self.shortcut_items.iter().position(|item| item.id() == id) {
-            Some(Action::Shortcut(Shortcut::ALL[i]))
-        } else if id == self.folder_item.id() {
-            Some(Action::OpenFolder)
-        } else if id == self.quit_item.id() {
-            Some(Action::Quit)
-        } else if let Some(i) = self.language_items.iter().position(|item| item.id() == id) {
-            Some(Action::Language(i))
-        } else {
-            self.recent_ids.iter().position(|item| item == id).map(Action::Recent).or_else(|| {
-                let (_, action) = self.update_ids.iter().find(|(item, _)| item == id)?;
-                Some(match action {
-                    Action::AutoUpdates(on) => Action::AutoUpdates(!on),
-                    Action::Channel(c) => Action::Channel(*c),
-                    Action::Install(tag) => Action::Install(tag.clone()),
-                    _ => Action::CheckUpdates,
-                })
-            })
+        if id == self.ask_item.id() {
+            return Some(Action::AskToStop(self.ask_item.is_checked()));
         }
+        if id == self.login_item.id() {
+            return Some(Action::OpenAtLogin(self.login_item.is_checked()));
+        }
+        self.actions.iter().chain(&self.rebuilt).find(|(item, _)| item == id).map(|(_, action)| action.clone())
+    }
+
+    /// The first line: what the app is doing.
+    pub fn set_status(&self, text: &str) {
+        self.status_item.set_text(text);
     }
 
     /// Shows whether the app may paste: allowed, or not, with the item that asks for it.
@@ -226,23 +265,128 @@ impl Tray {
         self.access_item.set_enabled(!allowed);
     }
 
-    /// Checks the `i`th of `LANGUAGES`, and only it.
+    /// Checks the `i`th of `LANGUAGES`, and only it, and names it in the menu's title.
     pub fn set_language(&self, i: usize) {
-        for (j, item) in self.language_items.iter().enumerate() {
-            item.set_checked(j == i);
+        check_one(&self.language_items, i);
+        self.language_menu.set_text(format!("Language: {}", LANGUAGES[i].0));
+    }
+
+    pub fn set_panel(&self, panel: Panel) {
+        check_one(&self.panel_items, Panel::ALL.iter().position(|p| *p == panel).unwrap_or(0));
+    }
+
+    pub fn set_open_at_login(&self, on: bool) {
+        self.login_item.set_checked(on);
+    }
+
+    pub fn set_ask_to_stop(&self, on: bool) {
+        self.ask_item.set_checked(on);
+    }
+
+    /// Shows a kind of recording's hotkey in use: its check mark, and the key next to its start item.
+    pub fn set_shortcut(&self, kind: Kind, shortcut: Shortcut) {
+        let (items, item) = match kind {
+            Kind::Dictation => (&self.dictation_shortcut_items, &self.dictation_item),
+            Kind::Meeting => (&self.meeting_shortcut_items, &self.meeting_item),
+        };
+        check_one(items, shortcuts::options(kind).iter().position(|s| *s == shortcut).unwrap_or(0));
+        let _ = item.set_accelerator(Some(Accelerator::new(shortcut.modifiers, shortcut.code)));
+    }
+
+    /// Fills the Microphone menu: the system's default first, then each one connected, the chosen one checked.
+    pub fn show_microphones(&mut self, names: &[String], default: Option<&str>, chosen: Option<&str>) {
+        // The chosen one, if it isn't connected now, is still listed: the default is used meanwhile.
+        let in_use = chosen.filter(|c| names.iter().any(|n| n == c));
+        self.microphone_menu.set_text(match in_use.or(default) {
+            Some(name) => format!("Microphone: {name}"),
+            None => "Microphone".to_owned(),
+        });
+        let default_title = match default {
+            Some(name) => format!("System default ({name})"),
+            None => "System default".to_owned(),
+        };
+        let mut entries = vec![(default_title, None, in_use.is_none())];
+        let mut listed: Vec<&str> = names.iter().map(String::as_str).collect();
+        if let Some(c) = chosen.filter(|c| !listed.contains(c)) {
+            listed.push(c);
+        }
+        for name in listed {
+            let title =
+                if names.iter().any(|n| n == name) { name.to_owned() } else { format!("{name} (not connected)") };
+            entries.push((title, Some(name.to_owned()), chosen == Some(name)));
+        }
+        let items: Vec<(Box<dyn IsMenuItem>, Option<Action>)> = entries
+            .into_iter()
+            .map(|(title, name, checked)| {
+                let item: Box<dyn IsMenuItem> = Box::new(CheckMenuItem::new(title, true, checked, None));
+                (item, Some(Action::Microphone(name)))
+            })
+            .collect();
+        let menu = self.microphone_menu.clone();
+        self.rebuild(&menu, "microphone", items, Vec::new());
+    }
+
+    /// Fills the "Recent dictations" menu: each item copies its dictation's text; then Show all.
+    pub fn show_recent(&mut self, recent: &[Saved]) {
+        let mut items: Vec<(Box<dyn IsMenuItem>, Option<Action>)> = Vec::new();
+        if recent.is_empty() {
+            items.push((Box::new(MenuItem::new("Nothing yet", false, None)), None));
+        }
+        for (i, saved) in recent.iter().enumerate() {
+            let title = format!("{} · {}", saved.when, preview(&saved.text));
+            items.push((Box::new(MenuItem::new(title, true, None)), Some(Action::Recent(i))));
+        }
+        items.push((Box::new(PredefinedMenuItem::separator()), None));
+        items.push((Box::new(MenuItem::new("Show all", true, None)), Some(Action::ShowDictations)));
+        let menu = self.recent_menu.clone();
+        self.rebuild(&menu, "recent", items, Vec::new());
+    }
+
+    /// Fills the "Recent meetings" menu: each item opens its transcript; then Show all.
+    pub fn show_meetings(&mut self, meetings: &[SavedMeeting]) {
+        let mut items: Vec<(Box<dyn IsMenuItem>, Option<Action>)> = Vec::new();
+        if meetings.is_empty() {
+            items.push((Box::new(MenuItem::new("Nothing yet", false, None)), None));
+        }
+        for m in meetings {
+            let title = match &m.duration {
+                Some(d) => format!("{} · {d}", m.when),
+                None => m.when.clone(),
+            };
+            items.push((Box::new(MenuItem::new(title, true, None)), Some(Action::RecentMeeting(m.open.clone()))));
+        }
+        items.push((Box::new(PredefinedMenuItem::separator()), None));
+        items.push((Box::new(MenuItem::new("Show all", true, None)), Some(Action::ShowMeetings)));
+        let menu = self.meetings_menu.clone();
+        self.rebuild(&menu, "meetings", items, Vec::new());
+    }
+
+    /// Replaces the items of `menu`, one of the rebuilt ones, named `owner`; `nested` are the actions of items in its
+    /// submenus.
+    fn rebuild(
+        &mut self,
+        menu: &Submenu,
+        owner: &'static str,
+        items: Vec<(Box<dyn IsMenuItem>, Option<Action>)>,
+        nested: Vec<(MenuId, Action)>,
+    ) {
+        while menu.remove_at(0).is_some() {}
+        let gone: Vec<MenuId> = self.owners.iter().filter(|(_, o)| *o == owner).map(|(id, _)| id.clone()).collect();
+        self.rebuilt.retain(|(id, _)| !gone.contains(id));
+        self.owners.retain(|(_, o)| *o != owner);
+        for (id, action) in nested {
+            self.owners.push((id.clone(), owner));
+            self.rebuilt.push((id, action));
+        }
+        for (item, action) in items {
+            if let Some(action) = action {
+                self.rebuilt.push((item.id().clone(), action));
+                self.owners.push((item.id().clone(), owner));
+            }
+            let _ = menu.append(item.as_ref());
         }
     }
 
-    /// Shows the dictation shortcut in use: its check mark, the dictation item's key and the tooltip.
-    pub fn set_shortcut(&self, shortcut: Shortcut) {
-        for (item, s) in self.shortcut_items.iter().zip(Shortcut::ALL) {
-            item.set_checked(s == shortcut);
-        }
-        let _ = self.dictation_item.set_accelerator(Some(Accelerator::new(MODIFIERS, shortcut.code())));
-        let _ = self.tray.set_tooltip(Some(tooltip(shortcut)));
-    }
-
-    /// Shows what runs: the items' titles, which can be used, and the icon.
     /// Shows where the model stands: the item in Settings, whether recording can start, and the icon.
     pub fn set_model(&mut self, model: &Model) {
         let failed = matches!(model, Model::Failed(_));
@@ -257,6 +401,7 @@ impl Tray {
         self.set_running(self.running);
     }
 
+    /// Shows what runs: the items' titles, which can be used, and the icon.
     pub fn set_running(&mut self, running: Option<Kind>) {
         self.running = running;
         self.dictation_item.set_text(if running == Some(Kind::Dictation) {
@@ -274,83 +419,56 @@ impl Tray {
         self.show_icon();
     }
 
-    /// Shows how far the transcription of meetings has got, or, with `None`, that none is being transcribed.
-    pub fn set_transcribing(&mut self, percent: Option<u32>) {
-        match (percent, self.transcribing) {
-            (Some(p), _) => self.status_item.set_text(format!("Transcribing the meeting… {p}%")),
-            (None, true) => {
-                let _ = self.menu.remove(&self.status_item);
-            }
-            (None, false) => {}
-        }
-        if percent.is_some() && !self.transcribing {
-            let _ = self.menu.insert(&self.status_item, 0);
-        }
-        self.transcribing = percent.is_some();
+    /// Whether a meeting is being transcribed again: the icon turns amber.
+    pub fn set_transcribing(&mut self, on: bool) {
+        self.transcribing = on;
         self.show_icon();
     }
 
     /// Fills the "Updates" menu: the version, how the last check went, the settings, and the versions to install.
     pub fn show_updates(&mut self, view: &UpdatesView) {
-        while self.updates_menu.remove_at(0).is_some() {}
-        self.update_ids.clear();
         let newest = view.listed.first().filter(|t| update::CURRENT.is_some_and(|c| update::newer(t, c)));
         self.updates_menu.set_text(match newest {
             Some(tag) => format!("Updates — {tag} is out"),
             None => "Updates".to_owned(),
         });
+        let mut items: Vec<(Box<dyn IsMenuItem>, Option<Action>)> = Vec::new();
         let Some(current) = update::CURRENT else {
-            let _ = self.updates_menu.append(&MenuItem::new("Development build: doesn't update", false, None));
-            return;
+            items.push((Box::new(MenuItem::new("Development build: doesn't update", false, None)), None));
+            let menu = self.updates_menu.clone();
+            return self.rebuild(&menu, "updates", items, Vec::new());
         };
-        let _ = self.updates_menu.append(&MenuItem::new(format!("tinydictate {current}"), false, None));
+        items.push((Box::new(MenuItem::new(format!("tinydictate {current}"), false, None)), None));
         if !view.status.is_empty() {
-            let _ = self.updates_menu.append(&MenuItem::new(&view.status, false, None));
+            items.push((Box::new(MenuItem::new(&view.status, false, None)), None));
         }
-        let check = MenuItem::new("Check for updates now", !view.busy, None);
-        self.add_update_item(&check, Action::CheckUpdates);
+        items.push((Box::new(MenuItem::new("Check for updates now", !view.busy, None)), Some(Action::CheckUpdates)));
         let auto = CheckMenuItem::new("Check automatically every day", true, view.auto, None);
-        self.add_update_item(&auto, Action::AutoUpdates(view.auto));
+        items.push((Box::new(auto), Some(Action::AutoUpdates(!view.auto))));
         let channels = Submenu::new(format!("Channel: {}", view.channel.title()), true);
+        let mut nested = Vec::new();
         for c in Channel::ALL {
             let item = CheckMenuItem::new(c.title(), true, c == view.channel, None);
-            self.update_ids.push((item.id().clone(), Action::Channel(c)));
+            nested.push((item.id().clone(), Action::Channel(c)));
             let _ = channels.append(&item);
         }
-        let _ = self.updates_menu.append(&channels);
-        let _ = self.updates_menu.append(&PredefinedMenuItem::separator());
+        items.push((Box::new(channels), None));
+        items.push((Box::new(PredefinedMenuItem::separator()), None));
         for tag in &view.listed {
             if tag == current {
-                let _ = self.updates_menu.append(&CheckMenuItem::new(format!("{tag} — installed"), false, true, None));
+                items.push((Box::new(CheckMenuItem::new(format!("{tag} — installed"), false, true, None)), None));
                 continue;
             }
             let what = if update::newer(tag, current) { "update and restart" } else { "go back" };
             let item = MenuItem::new(format!("{tag} — {what}"), !view.busy, None);
-            self.add_update_item(&item, Action::Install(tag.clone()));
+            items.push((Box::new(item), Some(Action::Install(tag.clone()))));
         }
         for tag in view.kept.iter().filter(|t| !view.listed.contains(t)) {
             let item = MenuItem::new(format!("{tag} (kept here) — go back"), !view.busy, None);
-            self.add_update_item(&item, Action::Install(tag.clone()));
+            items.push((Box::new(item), Some(Action::Install(tag.clone()))));
         }
-    }
-
-    fn add_update_item(&mut self, item: &dyn tray_icon::menu::IsMenuItem, action: Action) {
-        self.update_ids.push((item.id().clone(), action));
-        let _ = self.updates_menu.append(item);
-    }
-
-    /// Fills the "Recent dictations" menu: each item copies its dictation's text.
-    pub fn show_recent(&mut self, recent: &[Saved]) {
-        while self.recent_menu.remove_at(0).is_some() {}
-        self.recent_ids.clear();
-        if recent.is_empty() {
-            let _ = self.recent_menu.append(&MenuItem::new("Nothing yet", false, None));
-        }
-        for saved in recent {
-            let item = MenuItem::new(format!("{} · {}", saved.when, preview(&saved.text)), true, None);
-            self.recent_ids.push(item.id().clone());
-            let _ = self.recent_menu.append(&item);
-        }
+        let menu = self.updates_menu.clone();
+        self.rebuild(&menu, "updates", items, nested);
     }
 
     fn show_icon(&self) {
@@ -367,8 +485,11 @@ impl Tray {
     }
 }
 
-fn tooltip(shortcut: Shortcut) -> String {
-    format!("tinydictate: {} dictation, {MODIFIERS_TITLE}M meeting", shortcut.title())
+/// Checks the `i`th of a group of choices, and only it.
+fn check_one(items: &[CheckMenuItem], i: usize) {
+    for (j, item) in items.iter().enumerate() {
+        item.set_checked(j == i);
+    }
 }
 
 /// What the "Updates" menu shows.

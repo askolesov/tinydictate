@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use global_hotkey::hotkey::Modifiers;
+use global_hotkey::hotkey::{Code, Modifiers};
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::{
@@ -16,10 +16,28 @@ use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 
 use crate::log::LocalTime;
 use crate::overlay::{BOTTOM, Look};
+use crate::shortcuts::Shortcut;
 
-/// The hotkeys' modifiers, ⌘⇧, and how the menu writes them.
-pub const MODIFIERS: Modifiers = Modifiers::META.union(Modifiers::SHIFT);
-pub const MODIFIERS_TITLE: &str = "⌘⇧";
+/// The hotkeys a dictation and a meeting can have, the defaults first (see `shortcuts`). Left out: ⌘⇧S and ⌘⇧R, which
+/// would take Save As and Reload from other apps.
+pub const DICTATION_SHORTCUTS: [Shortcut; 5] = [
+    shortcut("cmd+shift+d", Modifiers::META.union(Modifiers::SHIFT), Code::KeyD, "⌘⇧D"),
+    shortcut("ctrl+alt+d", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyD, "⌃⌥D"),
+    shortcut("alt+space", Modifiers::ALT, Code::Space, "⌥Space"),
+    shortcut("ctrl+alt+space", Modifiers::CONTROL.union(Modifiers::ALT), Code::Space, "⌃⌥Space"),
+    shortcut("ctrl+alt+e", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyE, "⌃⌥E"),
+];
+pub const MEETING_SHORTCUTS: [Shortcut; 5] = [
+    shortcut("cmd+shift+m", Modifiers::META.union(Modifiers::SHIFT), Code::KeyM, "⌘⇧M"),
+    shortcut("ctrl+alt+m", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyM, "⌃⌥M"),
+    shortcut("ctrl+alt+r", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyR, "⌃⌥R"),
+    shortcut("ctrl+alt+cmd+m", Modifiers::CONTROL.union(Modifiers::ALT).union(Modifiers::META), Code::KeyM, "⌃⌥⌘M"),
+    shortcut("ctrl+alt+x", Modifiers::CONTROL.union(Modifiers::ALT), Code::KeyX, "⌃⌥X"),
+];
+
+const fn shortcut(id: &'static str, modifiers: Modifiers, code: Code, title: &'static str) -> Shortcut {
+    Shortcut { id, modifiers, code, title }
+}
 /// Pasting needs a permission the person gives (Accessibility), which the menu shows.
 pub const PASTE_PERMISSION: bool = true;
 /// The idle menu bar icon's color: black, for the menu bar to tint (a template image).
@@ -76,9 +94,44 @@ pub fn performance_cores() -> usize {
     out.ok().and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(4)
 }
 
-pub fn open_folder(dir: &Path) {
+/// Opens a file in its app, or a folder in Finder.
+pub fn open(path: &Path) {
     // `open` returns at once; waiting for it leaves no zombie process behind.
-    let _ = Command::new("open").arg(dir).status();
+    let _ = Command::new("open").arg(path).status();
+}
+
+/// The launch agent that opens the app at login: its being there is the setting.
+fn login_agent() -> PathBuf {
+    home().join("Library/LaunchAgents/com.askolesov.tinydictate.plist")
+}
+
+pub fn opens_at_login() -> bool {
+    login_agent().is_file()
+}
+
+/// Makes the app open at login, or not, through a launch agent that opens the app where it is now.
+pub fn set_open_at_login(on: bool) -> Result<(), String> {
+    if !on {
+        return std::fs::remove_file(login_agent()).or_else(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(e.to_string()),
+        });
+    }
+    let app = app::running()?;
+    let plist = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\"><dict>\n\
+         <key>Label</key><string>com.askolesov.tinydictate</string>\n\
+         <key>ProgramArguments</key><array><string>/usr/bin/open</string><string>{}</string></array>\n\
+         <key>RunAtLoad</key><true/>\n\
+         </dict></plist>\n",
+        app.display().to_string().replace('&', "&amp;").replace('<', "&lt;")
+    );
+    if let Some(dir) = login_agent().parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    crate::files::write_text(&login_agent(), &plist).map_err(|e| e.to_string())
 }
 
 /// The panel: a borderless, non-activating `NSPanel` above other windows, on every Space, that mouse clicks go
