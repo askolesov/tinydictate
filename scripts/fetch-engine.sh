@@ -3,6 +3,8 @@
 # uses gzipped: the app downloads them at its first start (src/model.rs, whose pinned REV and checksums a test checks
 # against these).
 set -eu
+# Git Bash on Windows would turn the sparse-checkout patterns, which start with /, into Windows paths.
+export MSYS_NO_PATHCONV=1
 REV=25cfa0b2a486b4f72b5fd59fdd8c86367a8870b6
 MODELS="en-ru-uk.tzf silero_vad.onnx tinypar.tpar"
 cd "$(dirname "$0")/.."
