@@ -7,6 +7,7 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::Kind;
 use crate::files::Saved;
+use crate::model::Model;
 use crate::recognizer::LANGUAGES;
 use crate::settings::{Settings, Shortcut};
 
@@ -18,10 +19,11 @@ pub const MEETING_KEY: Code = Code::KeyM;
 const PREVIEW_CHARS: usize = 50;
 
 /// The icon's colors: black for the menu bar to tint (a template), red while recording, amber while a meeting is
-/// transcribed again.
+/// transcribed again, blue while the model is downloaded or loaded.
 const IDLE: [u8; 4] = [0, 0, 0, 255];
 const RECORDING: [u8; 4] = [230, 50, 50, 255];
 const TRANSCRIBING: [u8; 4] = [235, 160, 20, 255];
+const PREPARING: [u8; 4] = [40, 120, 230, 255];
 
 /// What a click in the menu asks for.
 pub enum Action {
@@ -37,6 +39,8 @@ pub enum Action {
     Shortcut(Shortcut),
     /// Ask for Accessibility access again.
     RequestAccess,
+    /// Try again to download and load the model.
+    RetryModel,
     /// The `i`th of `LANGUAGES` chosen; shown by `set_language`.
     Language(usize),
     /// Copy the recent dictation of this index.
@@ -55,6 +59,8 @@ pub struct Tray {
     shortcut_items: Vec<CheckMenuItem>,
     /// Whether the app may paste (Accessibility access); a click asks for it when not.
     access_item: MenuItem,
+    /// Where the model stands; a click tries again when it failed.
+    model_item: MenuItem,
     live_item: CheckMenuItem,
     compact_item: CheckMenuItem,
     ask_item: CheckMenuItem,
@@ -66,6 +72,10 @@ pub struct Tray {
     /// What is recording, if anything.
     running: Option<Kind>,
     transcribing: bool,
+    /// The model is loaded: dictations and meetings can start.
+    model_ready: bool,
+    /// The model is being downloaded or loaded.
+    preparing: bool,
 }
 
 impl Tray {
@@ -95,7 +105,9 @@ impl Tray {
             shortcut_menu.append(item).expect("menu");
         }
         let access_item = MenuItem::new("Accessibility", false, None);
+        let model_item = MenuItem::new("Model", false, None);
         let settings_menu = Submenu::new("Settings", true);
+        settings_menu.append(&model_item).expect("menu");
         settings_menu.append(&access_item).expect("menu");
         settings_menu.append(&PredefinedMenuItem::separator()).expect("menu");
         settings_menu.append(&shortcut_menu).expect("menu");
@@ -132,6 +144,7 @@ impl Tray {
             meeting_item,
             shortcut_items,
             access_item,
+            model_item,
             live_item,
             compact_item,
             ask_item,
@@ -142,6 +155,8 @@ impl Tray {
             quit_item,
             running: None,
             transcribing: false,
+            model_ready: false,
+            preparing: false,
         }
     }
 
@@ -159,6 +174,8 @@ impl Tray {
             Some(Action::AskToStop(self.ask_item.is_checked()))
         } else if id == self.access_item.id() {
             Some(Action::RequestAccess)
+        } else if id == self.model_item.id() {
+            Some(Action::RetryModel)
         } else if let Some(i) = self.shortcut_items.iter().position(|item| item.id() == id) {
             Some(Action::Shortcut(Shortcut::ALL[i]))
         } else if id == self.folder_item.id() {
@@ -199,6 +216,20 @@ impl Tray {
     }
 
     /// Shows what runs: the items' titles, which can be used, and the icon.
+    /// Shows where the model stands: the item in Settings, whether recording can start, and the icon.
+    pub fn set_model(&mut self, model: &Model) {
+        let failed = matches!(model, Model::Failed(_));
+        self.model_item.set_text(if failed {
+            "Model: failed — Try again".to_owned()
+        } else {
+            format!("Model: {}", model.status())
+        });
+        self.model_item.set_enabled(failed);
+        self.model_ready = matches!(model, Model::Ready(_));
+        self.preparing = matches!(model, Model::Downloading(_) | Model::Loading);
+        self.set_running(self.running);
+    }
+
     pub fn set_running(&mut self, running: Option<Kind>) {
         self.running = running;
         self.dictation_item.set_text(if running == Some(Kind::Dictation) {
@@ -211,8 +242,8 @@ impl Tray {
         } else {
             "Start meeting recording"
         });
-        self.dictation_item.set_enabled(running != Some(Kind::Meeting));
-        self.meeting_item.set_enabled(running != Some(Kind::Dictation));
+        self.dictation_item.set_enabled(self.model_ready && running != Some(Kind::Meeting));
+        self.meeting_item.set_enabled(self.model_ready && running != Some(Kind::Dictation));
         self.show_icon();
     }
 
@@ -251,6 +282,8 @@ impl Tray {
             self.tray.set_icon(Some(icon(RECORDING)))
         } else if self.transcribing {
             self.tray.set_icon(Some(icon(TRANSCRIBING)))
+        } else if self.preparing {
+            self.tray.set_icon(Some(icon(PREPARING)))
         } else {
             self.tray.set_icon_templated(Some(icon(IDLE)))
         };

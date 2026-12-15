@@ -36,6 +36,11 @@ sound for 5 seconds, it says to check the Microphone permission.
 
 Language: Russian, English, or both (menu). Model: `en-ru-uk` (63M parameters, ~40 MB).
 
+**The model** isn't in the app: the first start downloads it (36 MB) into `~/.tinydictate/models/`, from tinyasr's
+repository at the commit the engine is built from, each file checked against its SHA-256. While it downloads and
+loads, the menu bar icon is blue, recording can't start (the shortcuts say how far it got) and **Settings → Model**
+shows the percentage; if it fails, that item tries again. Later starts only load it (about 2 seconds).
+
 ## Where things are kept
 
 `~/.tinydictate/` (the menu opens it):
@@ -44,6 +49,7 @@ Language: Russian, English, or both (menu). Model: `en-ru-uk` (63M parameters, ~
 |---|---|
 | `dictations/<date time>.wav`, `.txt` | each dictation's audio (16 kHz mono) and text; the last 500 are kept |
 | `meetings/<date time>/` | `me.wav`, `them.wav` and `transcript.md`; never removed |
+| `models/` | the recognition model, downloaded at the first start |
 | `settings.json` | the settings chosen in the menu, and the language |
 
 Audio is written while it is spoken (a crash loses at most the last second), text as its words become final. A
@@ -58,13 +64,14 @@ case fixes it), the app reopens it; audio lost meanwhile becomes silence, so the
 Needs Rust and the Xcode command line tools.
 
 ```sh
-make install   # fetches the engine and models, builds dist/tinydictate.app, copies it to /Applications and starts it
+make install   # fetches the engine, builds dist/tinydictate.app, copies it to /Applications and starts it
 make run       # runs it from the repo
 cargo test
 ```
 
-`scripts/fetch-engine.sh` fetches tinyasr at a pinned commit into `vendor/` (without its other
-models) and unpacks the models into `models/`.
+`scripts/fetch-engine.sh` fetches tinyasr at a pinned commit into `vendor/`, with only this app's models, gzipped; the
+app downloads its own copy at its first start (`src/model.rs`, whose pinned commit and checksums a test compares with
+these).
 
 ## Permissions
 
@@ -87,6 +94,7 @@ Settings looks allowed but isn't, and switching it off and on doesn't help; only
 | `src/settings.rs` | the settings chosen in the menu, kept in `settings.json` |
 | `src/meeting.rs` | a meeting's transcript file and its full-context pass |
 | `src/audio.rs` | the microphone or what the Mac plays (cpal), down to 16 kHz mono, kept in time |
+| `src/model.rs` | the model's download at the first start, and its load |
 | `src/recognizer.rs` | the models and languages; a live tinyasr session per track; the pass over a file |
 | `src/wav.rs` | a thread per track that writes its WAV as audio comes |
 | `src/transcript.rs` | a track's words; two tracks merged into a meeting transcript |

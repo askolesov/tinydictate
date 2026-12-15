@@ -1,5 +1,6 @@
 //! Where things are kept, in ~/.tinydictate: `dictations/` (each one's `<date time>.wav` and `.txt`, the last `KEEP`),
-//! `meetings/<date time>/` (`me.wav`, `them.wav`, `transcript.md`; never removed) and `settings.json`.
+//! `meetings/<date time>/` (`me.wav`, `them.wav`, `transcript.md`; never removed), `models/` (downloaded at the first
+//! start) and `settings.json`.
 
 use std::fs;
 use std::io::{self, Write};
@@ -49,6 +50,10 @@ pub fn home() -> PathBuf {
 
 pub fn root() -> PathBuf {
     home().join(".tinydictate")
+}
+
+pub fn models() -> PathBuf {
+    root().join("models")
 }
 
 pub fn settings() -> PathBuf {

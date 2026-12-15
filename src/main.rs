@@ -10,6 +10,7 @@ mod files;
 mod log;
 mod meeting;
 mod menu;
+mod model;
 mod overlay;
 mod paste;
 mod recognizer;
@@ -29,13 +30,13 @@ use objc2::MainThreadMarker;
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
-use tinyasr::Models;
 use tray_icon::menu::MenuEvent;
 
 use audio::{Source, Timeline};
 use files::Saved;
 use meeting::{Header, LIVE, REDOING, SPEAKERS};
 use menu::{Action, MEETING_KEY, MODIFIERS, Tray};
+use model::Model;
 use overlay::Overlay;
 use recognizer::{Command, LANGUAGES, Update};
 use settings::{Settings, Shortcut};
@@ -89,6 +90,8 @@ enum UserEvent {
     },
     /// Look again whether the app has Accessibility access.
     CheckAccess,
+    /// The model's next step: downloaded, loaded, or failed.
+    Model(Model),
     /// Time to see whether the microphone of the session of this number has given sound.
     MicCheck(u64),
     /// Press Return after a paste: the dictation was ended with Return.
@@ -186,7 +189,8 @@ impl Session {
 struct App {
     mtm: MainThreadMarker,
     proxy: EventLoopProxy<UserEvent>,
-    models: Result<Arc<Models>, String>,
+    /// The recognition models: until they are ready, nothing can be recorded.
+    model: Model,
     hotkeys: GlobalHotKeyManager,
     meeting_key: HotKey,
     cancel_key: HotKey,
@@ -222,22 +226,12 @@ fn main() {
     MenuEvent::set_event_handler(Some(Arc::new(move |e| {
         let _ = p.send_event(UserEvent::Menu(e));
     })));
-    let models = recognizer::load(&models_dir());
-    if let Err(e) = &models {
-        log::line(&format!("models: {e}"));
-    }
-
-    let mut models = Some(models);
     let mut app = None;
     event_loop.run(move |event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
             // The menu bar item can only be made once the app is running.
-            Event::NewEvents(StartCause::Init) => {
-                if let Some(models) = models.take() {
-                    app = Some(App::new(proxy.clone(), models));
-                }
-            }
+            Event::NewEvents(StartCause::Init) => app = Some(App::new(proxy.clone())),
             Event::UserEvent(e) => {
                 if let Some(app) = app.as_mut() {
                     app.handle(e, control_flow);
@@ -254,18 +248,8 @@ fn main() {
     });
 }
 
-/// The models: in the app bundle's Resources, or ./models when run from the repo.
-fn models_dir() -> PathBuf {
-    let exe = std::env::current_exe().unwrap_or_default();
-    let bundled = exe.parent().map(|d| d.join("../Resources/models"));
-    match bundled {
-        Some(dir) if dir.is_dir() => dir,
-        _ => PathBuf::from("models"),
-    }
-}
-
 impl App {
-    fn new(proxy: EventLoopProxy<UserEvent>, models: Result<Arc<Models>, String>) -> App {
+    fn new(proxy: EventLoopProxy<UserEvent>) -> App {
         let mtm = MainThreadMarker::new().expect("on the main thread");
         let settings = Settings::load();
         let meeting_key = HotKey::new(Some(MODIFIERS), MEETING_KEY);
@@ -282,7 +266,7 @@ impl App {
         let mut app = App {
             mtm,
             proxy,
-            models,
+            model: Model::Loading,
             hotkeys,
             meeting_key,
             cancel_key,
@@ -299,6 +283,7 @@ impl App {
             settings,
         };
         app.tray.show_recent(&app.recent);
+        app.prepare_model();
         if let Err(e) = dictation_key {
             let shortcut = app.settings.dictation_shortcut.title();
             log::line(&format!("hotkey {shortcut}: {e}"));
@@ -314,17 +299,39 @@ impl App {
                 }
             })
             .expect("start the access check");
-        // Meetings whose transcript is still live: the app quit or crashed while recording or before the final pass
-        // ended.
+        app
+    }
+
+    /// Downloads the model if it isn't there yet, and loads it, in the background.
+    fn prepare_model(&mut self) {
+        self.set_model(Model::Loading);
+        let proxy = self.proxy.clone();
+        model::prepare(move |model| {
+            let _ = proxy.send_event(UserEvent::Model(model));
+        });
+    }
+
+    fn set_model(&mut self, model: Model) {
+        self.model = model;
+        self.tray.set_model(&self.model);
+        match &self.model {
+            Model::Ready(_) => self.recover_meetings(),
+            Model::Failed(e) => self.notify(&format!("The model {}. Settings → Model tries again.", fail_text(e))),
+            Model::Downloading(_) | Model::Loading => {}
+        }
+    }
+
+    /// Runs the final pass of the meetings whose transcript is still live: the app quit or crashed while recording or
+    /// before the pass ended.
+    fn recover_meetings(&mut self) {
         let unfinished = [format!("- Transcript: {LIVE}"), format!("- Transcript: {REDOING}")];
         for m in files::meetings_marked(&unfinished) {
             if let Ok(text) = std::fs::read_to_string(&m.transcript) {
                 log::line(&format!("{}: running its final pass again", m.dir.display()));
                 let header = Header::read(&m, &text);
-                app.final_pass(m, header, Vec::new());
+                self.final_pass(m, header, Vec::new());
             }
         }
-        app
     }
 
     fn handle(&mut self, event: UserEvent, control_flow: &mut ControlFlow) {
@@ -367,6 +374,11 @@ impl App {
                 }
                 Some(Action::Shortcut(shortcut)) => self.set_dictation_shortcut(shortcut),
                 Some(Action::RequestAccess) => paste::ask_again(),
+                Some(Action::RetryModel) => {
+                    if matches!(self.model, Model::Failed(_)) {
+                        self.prepare_model();
+                    }
+                }
                 Some(Action::Language(i)) => {
                     self.settings.language = settings::codes(i);
                     self.save_settings();
@@ -442,6 +454,7 @@ impl App {
                 }
             }
             UserEvent::CheckAccess => self.tray.set_access(paste::allowed(false)),
+            UserEvent::Model(model) => self.set_model(model),
             UserEvent::MicCheck(number) => {
                 if self.session.as_ref().is_some_and(|s| s.number == number && !s.stopping && !s.tracks[0].hearing) {
                     self.notify(
@@ -478,9 +491,14 @@ impl App {
     }
 
     fn start(&mut self, kind: Kind) {
-        let models = match &self.models {
-            Ok(m) => m.clone(),
-            Err(e) => return self.notify(&format!("The model didn't load: {e}")),
+        let models = match &self.model {
+            Model::Ready(m) => m.clone(),
+            Model::Downloading(p) => return self.notify(&format!("The model isn't downloaded yet: {p}%.")),
+            Model::Loading => return self.notify("The model is loading, a few seconds…"),
+            Model::Failed(e) => {
+                let msg = format!("The model {}. Settings → Model tries again.", fail_text(e));
+                return self.notify(&msg);
+            }
         };
         let name = log::local_time().file_name();
         let (text_path, meeting, tracks) = match kind {
@@ -778,7 +796,8 @@ impl App {
 
     /// Recognizes a meeting's tracks again, whole, in the background, once `writers` have completed them.
     fn final_pass(&mut self, files: files::Meeting, header: Header, writers: Vec<JoinHandle<()>>) {
-        let Ok(models) = self.models.clone() else { return };
+        let Model::Ready(models) = &self.model else { return };
+        let models = models.clone();
         self.transcribing += 1;
         self.tray.set_transcribing(Some(0));
         let p = self.proxy.clone();
@@ -938,6 +957,11 @@ impl App {
             log::line(&format!("timer: {e}"));
         }
     }
+}
+
+/// "didn't download: …" or "didn't load: …", for a model that failed with `e`.
+fn fail_text(e: &str) -> String {
+    if e.starts_with("downloading") { format!("didn't download ({e})") } else { format!("didn't load ({e})") }
 }
 
 /// The hotkey of a dictation shortcut.
