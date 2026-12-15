@@ -368,7 +368,10 @@ impl App {
         self.model = model;
         self.tray.set_model(&self.model);
         match &self.model {
-            Model::Ready(_) => self.recover_meetings(),
+            Model::Ready(_) => {
+                self.recover_meetings();
+                self.welcome();
+            }
             Model::Failed(e) => self.notify(&format!("The model {}. Settings → Model tries again.", fail_text(e))),
             Model::Downloading(_) | Model::Loading => {}
         }
@@ -551,6 +554,7 @@ impl App {
                 Some(Action::RecentMeeting(path)) => platform::open(&path),
                 Some(Action::ShowDictations) => show_folder(&files::dictations()),
                 Some(Action::ShowMeetings) => show_folder(&files::meetings()),
+                Some(Action::Help) => platform::open(help_url()),
                 Some(Action::Quit) => *control_flow = ControlFlow::Exit,
                 None => {}
             },
@@ -1148,6 +1152,21 @@ impl App {
         self.tray.set_shortcut(kind, self.shortcut(kind));
     }
 
+    /// At the first start, once the model is ready: the shortcuts, and where the guide is. Shown once.
+    fn welcome(&mut self) {
+        if self.settings.welcomed {
+            return;
+        }
+        let msg = format!(
+            "Ready. {} starts and stops a dictation, {} a meeting. How to use… is in the menu.",
+            self.shortcut(Kind::Dictation).title,
+            self.shortcut(Kind::Meeting).title
+        );
+        self.notify(&msg);
+        self.settings.welcomed = true;
+        self.save_settings();
+    }
+
     /// Lists the microphones last found in the menu, the chosen one checked.
     fn show_microphones(&mut self) {
         let (names, default) = &self.microphones;
@@ -1200,6 +1219,11 @@ impl App {
 /// "didn't download: …" or "didn't load: …", for a model that failed with `e`.
 fn fail_text(e: &str) -> String {
     if e.starts_with("downloading") { format!("didn't download ({e})") } else { format!("didn't load ({e})") }
+}
+
+/// The guide: the README's How to use, as of the version running (a development build: the latest).
+fn help_url() -> String {
+    format!("https://github.com/askolesov/tinydictate/blob/{}/README.md#how-to-use", update::CURRENT.unwrap_or("main"))
 }
 
 /// Opens one of the app's folders, made first if nothing was saved there yet.

@@ -61,6 +61,8 @@ pub enum Action {
     Channel(Channel),
     /// Install this version, newer or older.
     Install(String),
+    /// Open the guide: the README's How to use, of the version running.
+    Help,
     Quit,
 }
 
@@ -167,12 +169,14 @@ impl Tray {
         settings_menu.append(&model_item).expect("menu");
 
         let updates_menu = Submenu::new("Updates", true);
+        let help_item = MenuItem::new("How to use…", true, None);
+        act(&help_item, Action::Help);
         let quit_item = MenuItem::new("Quit tinydictate", true, None);
         act(&quit_item, Action::Quit);
 
         let menu = Menu::new();
         let separator = || PredefinedMenuItem::separator();
-        let items: [&dyn IsMenuItem; 15] = [
+        let items: [&dyn IsMenuItem; 16] = [
             &status_item,
             &separator(),
             &dictation_item,
@@ -186,6 +190,7 @@ impl Tray {
             &separator(),
             &settings_menu,
             &updates_menu,
+            &help_item,
             &separator(),
             &quit_item,
         ];
@@ -349,9 +354,10 @@ impl Tray {
             items.push((Box::new(MenuItem::new("Nothing yet", false, None)), None));
         }
         for m in meetings {
-            let title = match &m.duration {
-                Some(d) => format!("{} · {d}", m.when),
-                None => m.when.clone(),
+            let title = if m.text.trim().is_empty() {
+                format!("{} · (no words)", m.when)
+            } else {
+                format!("{} · {}", m.when, preview(&m.text))
             };
             items.push((Box::new(MenuItem::new(title, true, None)), Some(Action::RecentMeeting(m.open.clone()))));
         }

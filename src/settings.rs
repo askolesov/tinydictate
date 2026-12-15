@@ -50,6 +50,8 @@ pub struct Settings {
     pub update_channel: Channel,
     /// Look for a newer release at each start and once a day; going back to an earlier version turns it off.
     pub check_updates: bool,
+    /// The first start's hint (the shortcuts, and where the guide is) has been shown.
+    pub welcomed: bool,
 }
 
 impl Default for Settings {
@@ -63,6 +65,7 @@ impl Default for Settings {
             microphone: None,
             update_channel: Channel::Stable,
             check_updates: true,
+            welcomed: false,
         }
     }
 }
@@ -112,6 +115,7 @@ mod tests {
             microphone: Some("USB Mic".to_owned()),
             update_channel: Channel::ReleaseCandidate,
             check_updates: false,
+            welcomed: true,
         };
         let text = serde_json::to_string(&settings).unwrap();
         assert!(text.contains("\"compact\""));

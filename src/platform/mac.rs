@@ -1,6 +1,6 @@
 //! macOS: AppKit's panel and alert, the pasteboard and Quartz key events, Accessibility, and the app bundle.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
 use global_hotkey::hotkey::{Code, Modifiers};
@@ -94,10 +94,10 @@ pub fn performance_cores() -> usize {
     out.ok().and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(4)
 }
 
-/// Opens a file in its app, or a folder in Finder.
-pub fn open(path: &Path) {
+/// Opens a file in its app, a folder in Finder, or a web address in the browser.
+pub fn open(target: impl AsRef<std::ffi::OsStr>) {
     // `open` returns at once; waiting for it leaves no zombie process behind.
-    let _ = Command::new("open").arg(path).status();
+    let _ = Command::new("open").arg(target).status();
 }
 
 /// The launch agent that opens the app at login: its being there is the setting.

@@ -16,12 +16,12 @@ pub struct Saved {
     pub text: String,
 }
 
-/// A past meeting, for the menu: when it started, how long it was (from its transcript), and what opens it.
+/// A past meeting, for the menu as a dictation is: when it started, its words, and what opens it.
 pub struct SavedMeeting {
     /// The start, as `14.12 18:05`.
     pub when: String,
-    /// As `00:42:10`, if the transcript says.
-    pub duration: Option<String>,
+    /// The transcript's words, without times and speakers.
+    pub text: String,
     /// Its transcript, or its folder if it has none.
     pub open: PathBuf,
 }
@@ -139,14 +139,22 @@ pub fn recent_meetings(n: usize) -> Vec<SavedMeeting> {
         .rev()
         .filter_map(|name| {
             let m = Meeting::at(meetings().join(&name));
-            let text = fs::read_to_string(&m.transcript).ok();
-            let duration =
-                text.as_deref().and_then(|t| t.lines().find_map(|l| l.strip_prefix("- Duration: ").map(str::to_owned)));
-            let open = if text.is_some() { m.transcript } else { m.dir };
-            Some(SavedMeeting { when: when(&name)?, duration, open })
+            let transcript = fs::read_to_string(&m.transcript).ok();
+            let text = transcript.as_deref().map(meeting_words).unwrap_or_default();
+            let open = if transcript.is_some() { m.transcript } else { m.dir };
+            Some(SavedMeeting { when: when(&name)?, text, open })
         })
         .take(n)
         .collect()
+}
+
+/// The words of a meeting's transcript: its `[00:12:31] Me: …` lines, without the time and the speaker.
+fn meeting_words(transcript: &str) -> String {
+    transcript
+        .lines()
+        .filter_map(|l| l.strip_prefix('[')?.split_once("] ")?.1.split_once(": ").map(|(_, words)| words))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// When something named by its start time started, as `14.12 18:05`: `2026-12-14 18-05-49` → `14.12 18:05`.
@@ -178,6 +186,12 @@ fn dictation_names(dir: &Path) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_meetings_words_leave_out_the_header_times_and_speakers() {
+        let t = "# Meeting x\n\n- Duration: 00:01:00\n\n[00:00:01] Me: Hello there.\n[00:00:04] Them: Hi!\n";
+        assert_eq!(meeting_words(t), "Hello there. Hi!");
+    }
 
     #[test]
     fn when_reads_a_start_time_name() {

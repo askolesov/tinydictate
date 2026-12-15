@@ -4,6 +4,33 @@ Dictation and meeting recording for macOS and Windows, recognized on the compute
 around [tinyasr](https://github.com/dkaraush/tinyasr), the on-device speech recognizer Telegram uses for dictation and
 voice-message transcription.
 
+## How to use
+
+tinydictate turns speech into text on your computer: nothing goes to a server. It lives in the menu bar (macOS) or
+the tray (Windows); its icon says what it is doing: plain when ready, **red** while recording, **amber** while a
+meeting is transcribed again, **blue** while the model is downloaded or loaded (once, at the first start: 36 MB).
+
+**Dictate** into any app: put the cursor where the text should go, press **⌘⇧D** (Windows: **Ctrl+Alt+D**) and speak.
+A panel at the bottom of the screen shows the words as they are recognized. Then:
+- **⌘⇧D** again stops, and the text is pasted where the cursor is;
+- **Return** stops, pastes, and presses Return: a chat message sent in one go;
+- **Esc** drops it: nothing is pasted (it is still saved).
+
+**Record a meeting**: press **⌘⇧M** (Windows: **Ctrl+Alt+M**) when it starts and again when it ends. It records you
+and what the computer plays (the others) as two tracks, and shows the live text. When it ends, the whole meeting is
+transcribed again with full context, which is more accurate than the live text; the icon is amber meanwhile, and the
+panel says when the transcript is ready.
+
+**Find what was recorded**: the menu's **Recent dictations** (a click copies one) and **Recent meetings** (a click
+opens its transcript); **Show all** opens the folder. Everything is in `~/.tinydictate/` (Windows:
+`%USERPROFILE%\.tinydictate\`): each dictation's audio and text, and each meeting's folder with both tracks' audio
+and `transcript.md`, `[00:12:31] Me: …` / `[00:12:40] Them: …`. Meetings are never deleted; the last 500
+dictations are kept.
+
+**Choose** in the menu the language (Russian, English, or either: auto), the microphone, and in Settings other
+shortcuts, how the panel looks, and Open at login. On macOS, pasting needs Accessibility access: Settings →
+Accessibility → Request… if the status line says Paste not allowed.
+
 ## The menu
 
 Top to bottom: what the app is doing, the two recordings, what a recording uses, what was recorded, then the
@@ -17,10 +44,11 @@ Start meeting recording          ⌘⇧M
 Language: Russian or English ▸   Russian / English / Russian or English (auto)
 Microphone: AirPods ▸            System default (…) / each one connected
 Recent dictations ▸              the last 10, a click copies one; Show all
-Recent meetings ▸                the last 5, a click opens its transcript; Show all
+Recent meetings ▸                the last 5 with their first words, a click opens the transcript; Show all
 Settings ▸                       Shortcuts ▸ Dictation / Meeting, Live text ▸ Full / Compact / Off,
                                  Ask to stop when a meeting goes quiet, Open at login, Accessibility (macOS), Model
 Updates ▸                        see Install and update
+How to use…                      this guide, as of the version running
 Quit tinydictate
 ```
 

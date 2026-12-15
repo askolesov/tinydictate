@@ -2,7 +2,7 @@
 //! portable `.exe`.
 
 use std::cell::RefCell;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 
@@ -108,9 +108,9 @@ pub fn performance_cores() -> usize {
     std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8))
 }
 
-/// Opens a file in its app, or a folder in Explorer.
-pub fn open(path: &Path) {
-    let _ = Command::new("explorer").arg(path).status();
+/// Opens a file in its app, a folder in Explorer, or a web address in the browser.
+pub fn open(target: impl AsRef<std::ffi::OsStr>) {
+    let _ = Command::new("explorer").arg(target).status();
 }
 
 /// The Run entry that starts the app at login: its being there is the setting.
