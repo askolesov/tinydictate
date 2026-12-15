@@ -15,37 +15,56 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tinyasr::Models;
 
-use crate::{files, log, platform, recognizer};
+use crate::{files, languages, log, platform, recognizer};
 
 /// The tinyasr commit the engine is built from (`scripts/fetch-engine.sh`): the models must be the ones it comes with.
 const REV: &str = "25cfa0b2a486b4f72b5fd59fdd8c86367a8870b6";
 /// How often the download's progress is looked at.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 
-/// A model file: its name, and its gzipped download's size and SHA-256.
+/// A model file: its name, its gzipped download's size, and the hash it is checked against.
 struct File {
-    name: &'static str,
+    name: String,
     gz_size: u64,
-    gz_sha256: &'static str,
+    check: Check,
 }
 
-const FILES: [File; 3] = [
-    File {
-        name: "en-ru-uk.tzf",
-        gz_size: 33_400_935,
-        gz_sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53",
-    },
-    File {
-        name: "silero_vad.onnx",
-        gz_size: 1_936_861,
-        gz_sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
-    },
-    File {
-        name: "tinypar.tpar",
-        gz_size: 714_848,
-        gz_sha256: "e8b35212b43fd673de7fd86ced813fe44a2b126132a52b1c394d227e04917f4c",
-    },
-];
+enum Check {
+    Sha256(&'static str),
+    /// The git blob SHA-1 GitHub lists for the file: the speech models' (`languages::MODELS`).
+    GitSha1(&'static str),
+}
+
+/// The files every speech model needs: voice activity detection and punctuation.
+fn shared() -> [File; 2] {
+    [
+        File {
+            name: "silero_vad.onnx".into(),
+            gz_size: 1_936_861,
+            check: Check::Sha256("4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13"),
+        },
+        File {
+            name: "tinypar.tpar".into(),
+            gz_size: 714_848,
+            check: Check::Sha256("e8b35212b43fd673de7fd86ced813fe44a2b126132a52b1c394d227e04917f4c"),
+        },
+    ]
+}
+
+/// The files speech model `stem` needs: its own and the shared ones.
+fn files_of(stem: &str) -> Vec<File> {
+    let mut out: Vec<File> = shared().into();
+    if let Some(m) = languages::model(stem) {
+        out.push(File { name: format!("{stem}.tzf"), gz_size: m.gz_size, check: Check::GitSha1(m.git_sha1) });
+    }
+    out
+}
+
+/// Whether speech model `stem` is on this computer.
+pub fn downloaded(stem: &str) -> bool {
+    let dir = files::models().join(REV);
+    files_of(stem).iter().all(|f| dir.join(&f.name).is_file())
+}
 
 /// Where the models stand.
 #[derive(Clone)]
@@ -70,14 +89,15 @@ impl Model {
     }
 }
 
-/// Downloads the models that aren't there yet and loads them, on a thread of its own; `report` is told each step.
-pub fn prepare(report: impl Fn(Model) + Send + 'static) {
+/// Downloads speech model `stem`'s files that aren't there yet and loads it, on a thread of its own; `report` is told
+/// each step.
+pub fn prepare(stem: &'static str, report: impl Fn(Model) + Send + 'static) {
     let spawned = thread::Builder::new().name("model".into()).spawn(move || {
         let dir = files::models().join(REV);
-        let model = match download(&dir, &report) {
+        let model = match download(&dir, &files_of(stem), &report) {
             Ok(()) => {
                 report(Model::Loading);
-                recognizer::load(&dir).map_or_else(Model::Failed, Model::Ready)
+                recognizer::load(&dir, stem).map_or_else(Model::Failed, Model::Ready)
             }
             Err(e) => Model::Failed(e),
         };
@@ -92,8 +112,8 @@ pub fn prepare(report: impl Fn(Model) + Send + 'static) {
 }
 
 /// Downloads into `dir` the files that aren't there.
-fn download(dir: &Path, report: &impl Fn(Model)) -> Result<(), String> {
-    let missing: Vec<&File> = FILES.iter().filter(|f| !dir.join(f.name).is_file()).collect();
+fn download(dir: &Path, files: &[File], report: &impl Fn(Model)) -> Result<(), String> {
+    let missing: Vec<&File> = files.iter().filter(|f| !dir.join(&f.name).is_file()).collect();
     if missing.is_empty() {
         return Ok(());
     }
@@ -123,7 +143,7 @@ fn download(dir: &Path, report: &impl Fn(Model)) -> Result<(), String> {
             }
             thread::sleep(PROGRESS_EVERY);
         };
-        let result = if status.success() { unpack(&gz, &dir.join(file.name), file) } else { Err(format!("{status}")) };
+        let result = if status.success() { unpack(&gz, &dir.join(&file.name), file) } else { Err(format!("{status}")) };
         let _ = fs::remove_file(&gz);
         result.map_err(|e| format!("downloading {}: {e}", file.name))?;
         done += file.gz_size;
@@ -133,7 +153,14 @@ fn download(dir: &Path, report: &impl Fn(Model)) -> Result<(), String> {
 
 /// Checks the downloaded `gz` against `file`'s SHA-256 and unpacks it to `to`.
 fn unpack(gz: &Path, to: &Path, file: &File) -> Result<(), String> {
-    if sha256(gz).map_err(|e| e.to_string())? != file.gz_sha256 {
+    let hash = match file.check {
+        Check::Sha256(_) => sha256(gz),
+        Check::GitSha1(_) => git_sha1(gz),
+    };
+    let expected = match file.check {
+        Check::Sha256(h) | Check::GitSha1(h) => h,
+    };
+    if hash.map_err(|e| e.to_string())? != expected {
         return Err("the download isn't the expected file".to_owned());
     }
     let tmp = to.with_extension("tmp");
@@ -147,6 +174,15 @@ fn unpack(gz: &Path, to: &Path, file: &File) -> Result<(), String> {
         let _ = fs::remove_file(&tmp);
     }
     unpacked.map_err(|e| format!("unpacking: {e}"))
+}
+
+/// The git blob SHA-1 of a file: SHA-1 of `blob <size>\0` and its bytes.
+fn git_sha1(path: &Path) -> io::Result<String> {
+    let data = fs::read(path)?;
+    let mut hasher = sha1::Sha1::new();
+    hasher.update(format!("blob {}\0", data.len()).as_bytes());
+    hasher.update(&data);
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn sha256(path: &Path) -> io::Result<String> {
@@ -172,10 +208,15 @@ mod tests {
     fn pinned_files_match_the_engines_commit() {
         let head = Command::new("git").args(["-C", "vendor/tinyasr", "rev-parse", "HEAD"]).output().unwrap();
         assert_eq!(String::from_utf8_lossy(&head.stdout).trim(), REV);
-        for file in &FILES {
+        // The engine's checkout has the shared files and the default model; the hashes of both kinds are checked.
+        for file in files_of("en-ru-uk") {
             let gz = Path::new("vendor/tinyasr/models").join(format!("{}.gz", file.name));
             assert_eq!(fs::metadata(&gz).unwrap().len(), file.gz_size, "{}", file.name);
-            assert_eq!(sha256(&gz).unwrap(), file.gz_sha256, "{}", file.name);
+            let (hash, expected) = match file.check {
+                Check::Sha256(h) => (sha256(&gz).unwrap(), h),
+                Check::GitSha1(h) => (git_sha1(&gz).unwrap(), h),
+            };
+            assert_eq!(hash, expected, "{}", file.name);
         }
     }
 
@@ -186,7 +227,7 @@ mod tests {
         let gz = dir.join("x.gz.part");
         fs::write(&gz, b"not the model").unwrap();
         let to = dir.join("x");
-        assert!(unpack(&gz, &to, &FILES[2]).is_err());
+        assert!(unpack(&gz, &to, &shared()[1]).is_err());
         assert!(!to.exists());
         let _ = fs::remove_dir_all(dir);
     }

@@ -12,6 +12,7 @@
 
 mod audio;
 mod files;
+mod languages;
 mod log;
 mod meeting;
 mod menu;
@@ -38,12 +39,13 @@ use tray_icon::menu::MenuEvent;
 
 use audio::{Source, Timeline};
 use files::Saved;
+use languages::LANGUAGES;
 use meeting::{Header, LIVE, REDOING, SPEAKERS};
 use menu::{Action, MEETING_KEY, Tray, UpdatesView};
 use model::Model;
 use overlay::Overlay;
 use platform::{MODIFIERS, MODIFIERS_TITLE, paste};
-use recognizer::{Command, LANGUAGES, Update};
+use recognizer::{Command, Update};
 use settings::{Settings, Shortcut};
 use transcript::Transcript;
 use update::Release;
@@ -209,6 +211,10 @@ struct App {
     proxy: EventLoopProxy<UserEvent>,
     /// The recognition models: until they are ready, nothing can be recorded.
     model: Model,
+    /// The speech model `model` is: the chosen language's.
+    model_stem: &'static str,
+    /// The meetings left unfinished have been looked for (once, when a model is first ready).
+    recovered: bool,
     hotkeys: GlobalHotKeyManager,
     meeting_key: HotKey,
     cancel_key: HotKey,
@@ -292,6 +298,8 @@ impl App {
         let mut app = App {
             proxy,
             model: Model::Loading,
+            model_stem: "",
+            recovered: false,
             hotkeys,
             meeting_key,
             cancel_key,
@@ -336,11 +344,12 @@ impl App {
         app
     }
 
-    /// Downloads the model if it isn't there yet, and loads it, in the background.
+    /// Downloads the chosen language's model if it isn't there yet, and loads it, in the background.
     fn prepare_model(&mut self) {
+        self.model_stem = LANGUAGES[self.settings.language_index()].model;
         self.set_model(Model::Loading);
         let proxy = self.proxy.clone();
-        model::prepare(move |model| {
+        model::prepare(self.model_stem, move |model| {
             let _ = proxy.send_event(UserEvent::Model(model));
         });
     }
@@ -348,11 +357,38 @@ impl App {
     fn set_model(&mut self, model: Model) {
         self.model = model;
         self.tray.set_model(&self.model);
+        self.show_languages();
         match &self.model {
-            Model::Ready(_) => self.recover_meetings(),
+            Model::Ready(_) if !self.recovered => {
+                self.recovered = true;
+                self.recover_meetings();
+            }
+            Model::Ready(_) => {}
             Model::Failed(e) => self.notify(&format!("The model {}. Settings → Model tries again.", fail_text(e))),
             Model::Downloading(_) | Model::Loading => {}
         }
+    }
+
+    fn show_languages(&mut self) {
+        let state = self.model.status();
+        self.tray.show_languages(self.settings.language_index(), self.model_stem, &state, &model::downloaded);
+    }
+
+    /// Chooses the `i`th of `LANGUAGES`: its model is downloaded if need be and loaded, unless it is the one in use.
+    fn choose_language(&mut self, i: usize) {
+        let busy = matches!(self.model, Model::Downloading(_) | Model::Loading);
+        if self.session.is_some() {
+            self.notify("Stop the recording first, then change the language.");
+        } else if busy && LANGUAGES[i].model != self.model_stem {
+            self.notify("Another language's model is being prepared: choose again once it's ready.");
+        } else {
+            self.settings.language = settings::codes(i);
+            self.save_settings();
+            if LANGUAGES[i].model != self.model_stem || matches!(self.model, Model::Failed(_)) {
+                self.prepare_model();
+            }
+        }
+        self.show_languages();
     }
 
     /// Shows the updates as they stand in the menu.
@@ -511,11 +547,7 @@ impl App {
                         self.prepare_model();
                     }
                 }
-                Some(Action::Language(i)) => {
-                    self.settings.language = settings::codes(i);
-                    self.save_settings();
-                    self.tray.set_language(i);
-                }
+                Some(Action::Language(i)) => self.choose_language(i),
                 Some(Action::Recent(i)) => paste::copy(&self.recent[i].text),
                 Some(Action::OpenFolder) => {
                     let dir = files::root();
@@ -674,7 +706,7 @@ impl App {
         };
         self.sessions += 1;
         let number = self.sessions;
-        let langs = LANGUAGES[self.settings.language_index()].1;
+        let langs = LANGUAGES[self.settings.language_index()].codes;
         log::line(&format!("start {}, {langs:?}", if kind == Kind::Meeting { "meeting" } else { "dictation" }));
         let started = Instant::now();
         let tracks = tracks

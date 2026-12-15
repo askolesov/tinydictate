@@ -7,9 +7,9 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
 use crate::Kind;
 use crate::files::Saved;
+use crate::languages::{self, LANGUAGES};
 use crate::model::Model;
 use crate::platform::{self, MODIFIERS, MODIFIERS_TITLE};
-use crate::recognizer::LANGUAGES;
 use crate::settings::{Settings, Shortcut};
 use crate::update::{self, Channel};
 
@@ -71,7 +71,9 @@ pub struct Tray {
     live_item: CheckMenuItem,
     compact_item: CheckMenuItem,
     ask_item: CheckMenuItem,
-    language_items: Vec<CheckMenuItem>,
+    /// The languages: those on this computer, then all of them; rebuilt as the model's status changes.
+    language_menu: Submenu,
+    language_ids: Vec<(MenuId, usize)>,
     recent_menu: Submenu,
     recent_ids: Vec<MenuId>,
     updates_menu: Submenu,
@@ -101,12 +103,7 @@ impl Tray {
         let compact_item = CheckMenuItem::new("Compact live text", true, settings.compact, None);
         let ask_item =
             CheckMenuItem::new("Ask to stop when a meeting goes quiet", true, settings.ask_to_stop_when_quiet, None);
-        let language = settings.language_index();
-        let language_items: Vec<CheckMenuItem> = LANGUAGES
-            .iter()
-            .enumerate()
-            .map(|(i, (title, _))| CheckMenuItem::new(*title, true, i == language, None))
-            .collect();
+        let language_menu = Submenu::new("Language", true);
         let recent_menu = Submenu::new("Recent dictations", true);
         let updates_menu = Submenu::new("Updates", true);
         let folder_item = MenuItem::new("Open tinydictate folder", true, None);
@@ -134,9 +131,7 @@ impl Tray {
         menu.append(&dictation_item).expect("menu");
         menu.append(&meeting_item).expect("menu");
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
-        for item in &language_items {
-            menu.append(item).expect("menu");
-        }
+        menu.append(&language_menu).expect("menu");
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
         menu.append(&recent_menu).expect("menu");
         menu.append(&folder_item).expect("menu");
@@ -163,7 +158,8 @@ impl Tray {
             live_item,
             compact_item,
             ask_item,
-            language_items,
+            language_menu,
+            language_ids: Vec::new(),
             recent_menu,
             recent_ids: Vec::new(),
             updates_menu,
@@ -201,8 +197,8 @@ impl Tray {
             Some(Action::OpenFolder)
         } else if id == self.quit_item.id() {
             Some(Action::Quit)
-        } else if let Some(i) = self.language_items.iter().position(|item| item.id() == id) {
-            Some(Action::Language(i))
+        } else if let Some((_, i)) = self.language_ids.iter().find(|(item, _)| item == id) {
+            Some(Action::Language(*i))
         } else {
             self.recent_ids.iter().position(|item| item == id).map(Action::Recent).or_else(|| {
                 let (_, action) = self.update_ids.iter().find(|(item, _)| item == id)?;
@@ -226,11 +222,42 @@ impl Tray {
         self.access_item.set_enabled(!allowed);
     }
 
-    /// Checks the `i`th of `LANGUAGES`, and only it.
-    pub fn set_language(&self, i: usize) {
-        for (j, item) in self.language_items.iter().enumerate() {
-            item.set_checked(j == i);
+    /// Fills the Language menu: the languages whose model is on this computer, the chosen one checked; then All
+    /// languages, alphabetical, each with its model's state. `loaded` is the model in use and `state` how it stands
+    /// (ready, loading…, downloading… 37%); `downloaded` says whether another model is on this computer.
+    pub fn show_languages(&mut self, selected: usize, loaded: &str, state: &str, downloaded: &dyn Fn(&str) -> bool) {
+        while self.language_menu.remove_at(0).is_some() {}
+        self.language_ids.clear();
+        self.language_menu.set_text(format!("Language: {}", LANGUAGES[selected].name));
+        let status = |i: usize| -> String {
+            let l = &LANGUAGES[i];
+            if l.model == loaded {
+                state.to_owned()
+            } else if downloaded(l.model) {
+                "downloaded".to_owned()
+            } else {
+                let mb = languages::model(l.model).map_or(0, |m| m.gz_size) as f64 / 1_048_576.0;
+                format!("{mb:.0} MB")
+            }
+        };
+        let here: Vec<usize> =
+            (0..LANGUAGES.len()).filter(|&i| LANGUAGES[i].model == loaded || downloaded(LANGUAGES[i].model)).collect();
+        for &i in &here {
+            let item = CheckMenuItem::new(LANGUAGES[i].name, true, i == selected, None);
+            self.language_ids.push((item.id().clone(), i));
+            let _ = self.language_menu.append(&item);
         }
+        let _ = self.language_menu.append(&PredefinedMenuItem::separator());
+        let all = Submenu::new("All languages", true);
+        let mut order: Vec<usize> = (0..LANGUAGES.len()).collect();
+        order.sort_by_key(|&i| LANGUAGES[i].name);
+        for i in order {
+            let item =
+                CheckMenuItem::new(format!("{}  ·  {}", LANGUAGES[i].name, status(i)), true, i == selected, None);
+            self.language_ids.push((item.id().clone(), i));
+            let _ = all.append(&item);
+        }
+        let _ = self.language_menu.append(&all);
     }
 
     /// Shows the dictation shortcut in use: its check mark, the dictation item's key and the tooltip.

@@ -12,10 +12,6 @@ use tinyasr::{Event, Files, Models, Options, Session, Transcription, Word};
 
 use crate::log;
 
-/// The languages one can speak in: their menu title and the model's codes.
-pub const LANGUAGES: [(&str, &[&str]); 3] =
-    [("Russian", &["ru"]), ("English", &["en"]), ("Russian + English", &["ru", "en"])];
-
 /// What a live session is told.
 pub enum Command {
     /// 16 kHz mono audio.
@@ -34,12 +30,13 @@ pub enum Update {
     Failed,
 }
 
-pub fn load(dir: &Path) -> Result<Arc<Models>, String> {
+/// Loads speech model `stem` (`<stem>.tzf`) and the shared files from `dir`.
+pub fn load(dir: &Path, stem: &str) -> Result<Arc<Models>, String> {
     let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("{name}: {e}"));
-    let asr = read("en-ru-uk.tzf")?;
+    let asr = read(&format!("{stem}.tzf"))?;
     let vad = read("silero_vad.onnx")?;
     let para = read("tinypar.tpar")?;
-    let mut models = Models::load(Files { asr: &asr, vad: &vad }).map_err(|e| format!("en-ru-uk.tzf: {e}"))?;
+    let mut models = Models::load(Files { asr: &asr, vad: &vad }).map_err(|e| format!("{stem}.tzf: {e}"))?;
     models.set_para(Some(&para)).map_err(|e| format!("tinypar.tpar: {e}"))?;
     models.set_threads(crate::platform::performance_cores());
     log::line(&format!("models loaded: {:?}", models.langs()));

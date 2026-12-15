@@ -6,7 +6,7 @@ use std::io;
 use global_hotkey::hotkey::Code;
 use serde::{Deserialize, Serialize};
 
-use crate::recognizer::LANGUAGES;
+use crate::languages::LANGUAGES;
 use crate::update::Channel;
 use crate::{files, log};
 
@@ -97,7 +97,7 @@ impl Settings {
 
 /// The codes of the `i`th of `LANGUAGES`.
 pub fn codes(i: usize) -> Vec<String> {
-    LANGUAGES[i].1.iter().map(|c| (*c).to_owned()).collect()
+    LANGUAGES[i].codes.iter().map(|c| (*c).to_owned()).collect()
 }
 
 #[cfg(test)]
