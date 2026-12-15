@@ -366,8 +366,8 @@ pub mod paste {
     use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-        VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, MapVirtualKeyW,
+        SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
     };
 
     use super::wide;
@@ -542,13 +542,18 @@ pub mod paste {
         send(&inputs);
     }
 
+    /// A key press or release, with the key's scan code as well: apps built on Chromium or WebView2 (claude-mux among
+    /// them) tell keys by the physical key, which a press without one doesn't have, so Ctrl+V wouldn't paste there.
+    /// The key no keyboard has keeps none.
     fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+        // SAFETY: takes a key code.
+        let scan = if vk == VK_NONE { 0 } else { unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC) } };
         INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: vk,
-                    wScan: 0,
+                    wScan: scan as u16,
                     dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
                     time: 0,
                     dwExtraInfo: 0,
