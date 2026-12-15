@@ -6,6 +6,8 @@
 	<string>tinydictate</string>
 	<key>CFBundleDisplayName</key>
 	<string>tinydictate</string>
+	<key>CFBundleIconFile</key>
+	<string>tinydictate</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.askolesov.tinydictate</string>
 	<key>CFBundleExecutable</key>

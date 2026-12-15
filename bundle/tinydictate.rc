@@ -1,0 +1,2 @@
+// The Windows exe's icon (drawn by scripts/icons.py), embedded by build.rs.
+1 ICON "tinydictate.ico"

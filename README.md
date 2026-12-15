@@ -1,5 +1,7 @@
 # tinydictate
 
+<img src="bundle/icon.png" width="96" alt="">
+
 Dictation and meeting recording for macOS and Windows, recognized on the computer itself: a menu bar (tray) app
 around [tinyasr](https://github.com/dkaraush/tinyasr), the on-device speech recognizer Telegram uses for dictation and
 voice-message transcription.
@@ -110,7 +112,7 @@ shows the percentage; if it fails, that item tries again. Later starts only load
 
 From the [latest release](https://github.com/askolesov/tinydictate/releases/latest):
 - **macOS** (Apple Silicon): `tinydictate-mac.zip`; unzip it, move `tinydictate.app` to Applications and open it. The
-  first time, right-click → Open (it is signed ad hoc, not by a known developer).
+  first time, right-click → Open (it is signed by its own certificate, not by a developer Apple knows).
 - **Windows** (x64): `tinydictate-windows-x64.exe`, the whole app; put it where it can stay (it replaces itself on
   updates, so somewhere you can write, like `%LOCALAPPDATA%\Programs`) and run it. It is unsigned: SmartScreen asks
   once, More info → Run anyway. It sits in the tray; to start it with Windows, Settings → Open at login.
@@ -124,8 +126,7 @@ It updates itself, as claude-mux does. **Updates** in the menu:
   automatic checks off, so the version left isn't offered again unasked.
 
 Each install is checked against the release's `checksums.txt`, and the app restarts into it (not while recording).
-On macOS each version is signed anew, so after an update Accessibility needs **Settings → Accessibility →
-Request…** again, and the Microphone may ask again.
+Every version is signed by the same certificate, so macOS keeps the permissions it gave across updates.
 
 ## Where things are kept
 
@@ -154,6 +155,7 @@ Needs Rust; on macOS the Xcode command line tools, on Windows the MSVC build too
 ```sh
 make install   # fetches the engine, builds dist/tinydictate.app, copies it to /Applications and starts it
 make zip RELEASE=v1.2.3   # a release build zipped, with its checksums, in out/
+python3 scripts/icons.py  # draws the icons into bundle/ (needs Pillow)
 make run       # runs it from the repo
 cargo test
 ```
@@ -177,10 +179,12 @@ what the computer plays is recorded from the default output device without askin
 
 On macOS:
 
-The build is signed ad hoc, so after every rebuild macOS sees a new app: an entry left by the old build in System
-Settings looks allowed but isn't, and switching it off and on doesn't help; only removing it does.
+Releases, and builds on a Mac that has the signing key, are signed by tinydictate's own certificate (a self-signed
+one; the key is in the repo's Actions secrets): macOS ties the permissions to it, so they outlive updates and rebuilds.
+A build without the key is signed ad hoc, and macOS sees each such build as a new app: an entry left by an earlier one
+in System Settings looks allowed but isn't, and switching it off and on doesn't help; only removing it does.
 
-- **Microphone**: asked on the first dictation or meeting. After a rebuild: `tccutil reset Microphone
+- **Microphone**: asked on the first dictation or meeting. After an ad hoc build: `tccutil reset Microphone
   com.askolesov.tinydictate`, then allow it at the next dictation.
 - **System audio recording**: asked on the first meeting.
 - **Accessibility** (pasting; the app presses ⌘V): asked at the first start; without it the text is left on the
