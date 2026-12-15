@@ -10,6 +10,7 @@ use crate::files::Saved;
 use crate::model::Model;
 use crate::recognizer::LANGUAGES;
 use crate::settings::{Settings, Shortcut};
+use crate::update::{self, Channel};
 
 /// The hotkeys' modifiers, ⌘⇧.
 pub const MODIFIERS: Modifiers = Modifiers::META.union(Modifiers::SHIFT);
@@ -41,6 +42,14 @@ pub enum Action {
     RequestAccess,
     /// Try again to download and load the model.
     RetryModel,
+    /// Look for updates now.
+    CheckUpdates,
+    /// "Check automatically" switched on or off.
+    AutoUpdates(bool),
+    /// An update channel chosen; shown once the updates are shown again.
+    Channel(Channel),
+    /// Install this version, newer or older.
+    Install(String),
     /// The `i`th of `LANGUAGES` chosen; shown by `set_language`.
     Language(usize),
     /// Copy the recent dictation of this index.
@@ -67,6 +76,9 @@ pub struct Tray {
     language_items: Vec<CheckMenuItem>,
     recent_menu: Submenu,
     recent_ids: Vec<MenuId>,
+    updates_menu: Submenu,
+    /// The items of the updates menu that act, rebuilt with it.
+    update_ids: Vec<(MenuId, Action)>,
     folder_item: MenuItem,
     quit_item: MenuItem,
     /// What is recording, if anything.
@@ -98,6 +110,7 @@ impl Tray {
             .map(|(i, (title, _))| CheckMenuItem::new(*title, true, i == language, None))
             .collect();
         let recent_menu = Submenu::new("Recent dictations", true);
+        let updates_menu = Submenu::new("Updates", true);
         let folder_item = MenuItem::new("Open tinydictate folder", true, None);
         let quit_item = MenuItem::new("Quit", true, None);
         let shortcut_menu = Submenu::new("Dictation shortcut", true);
@@ -127,6 +140,7 @@ impl Tray {
         menu.append(&recent_menu).expect("menu");
         menu.append(&folder_item).expect("menu");
         menu.append(&settings_menu).expect("menu");
+        menu.append(&updates_menu).expect("menu");
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
         menu.append(&quit_item).expect("menu");
 
@@ -151,6 +165,8 @@ impl Tray {
             language_items,
             recent_menu,
             recent_ids: Vec::new(),
+            updates_menu,
+            update_ids: Vec::new(),
             folder_item,
             quit_item,
             running: None,
@@ -185,7 +201,15 @@ impl Tray {
         } else if let Some(i) = self.language_items.iter().position(|item| item.id() == id) {
             Some(Action::Language(i))
         } else {
-            self.recent_ids.iter().position(|item| item == id).map(Action::Recent)
+            self.recent_ids.iter().position(|item| item == id).map(Action::Recent).or_else(|| {
+                let (_, action) = self.update_ids.iter().find(|(item, _)| item == id)?;
+                Some(match action {
+                    Action::AutoUpdates(on) => Action::AutoUpdates(!on),
+                    Action::Channel(c) => Action::Channel(*c),
+                    Action::Install(tag) => Action::Install(tag.clone()),
+                    _ => Action::CheckUpdates,
+                })
+            })
         }
     }
 
@@ -263,6 +287,55 @@ impl Tray {
         self.show_icon();
     }
 
+    /// Fills the "Updates" menu: the version, how the last check went, the settings, and the versions to install.
+    pub fn show_updates(&mut self, view: &UpdatesView) {
+        while self.updates_menu.remove_at(0).is_some() {}
+        self.update_ids.clear();
+        let newest = view.listed.first().filter(|t| update::CURRENT.is_some_and(|c| update::newer(t, c)));
+        self.updates_menu.set_text(match newest {
+            Some(tag) => format!("Updates — {tag} is out"),
+            None => "Updates".to_owned(),
+        });
+        let Some(current) = update::CURRENT else {
+            let _ = self.updates_menu.append(&MenuItem::new("Development build: doesn't update", false, None));
+            return;
+        };
+        let _ = self.updates_menu.append(&MenuItem::new(format!("tinydictate {current}"), false, None));
+        if !view.status.is_empty() {
+            let _ = self.updates_menu.append(&MenuItem::new(&view.status, false, None));
+        }
+        let check = MenuItem::new("Check for updates now", !view.busy, None);
+        self.add_update_item(&check, Action::CheckUpdates);
+        let auto = CheckMenuItem::new("Check automatically every day", true, view.auto, None);
+        self.add_update_item(&auto, Action::AutoUpdates(view.auto));
+        let channels = Submenu::new(format!("Channel: {}", view.channel.title()), true);
+        for c in Channel::ALL {
+            let item = CheckMenuItem::new(c.title(), true, c == view.channel, None);
+            self.update_ids.push((item.id().clone(), Action::Channel(c)));
+            let _ = channels.append(&item);
+        }
+        let _ = self.updates_menu.append(&channels);
+        let _ = self.updates_menu.append(&PredefinedMenuItem::separator());
+        for tag in &view.listed {
+            if tag == current {
+                let _ = self.updates_menu.append(&CheckMenuItem::new(format!("{tag} — installed"), false, true, None));
+                continue;
+            }
+            let what = if update::newer(tag, current) { "update and restart" } else { "go back" };
+            let item = MenuItem::new(format!("{tag} — {what}"), !view.busy, None);
+            self.add_update_item(&item, Action::Install(tag.clone()));
+        }
+        for tag in view.kept.iter().filter(|t| !view.listed.contains(t)) {
+            let item = MenuItem::new(format!("{tag} (kept here) — go back"), !view.busy, None);
+            self.add_update_item(&item, Action::Install(tag.clone()));
+        }
+    }
+
+    fn add_update_item(&mut self, item: &dyn tray_icon::menu::IsMenuItem, action: Action) {
+        self.update_ids.push((item.id().clone(), action));
+        let _ = self.updates_menu.append(item);
+    }
+
     /// Fills the "Recent dictations" menu: each item copies its dictation's text.
     pub fn show_recent(&mut self, recent: &[Saved]) {
         while self.recent_menu.remove_at(0).is_some() {}
@@ -292,6 +365,20 @@ impl Tray {
 
 fn tooltip(shortcut: Shortcut) -> String {
     format!("tinydictate: {} dictation, ⌘⇧M meeting", shortcut.title())
+}
+
+/// What the "Updates" menu shows.
+pub struct UpdatesView {
+    pub channel: Channel,
+    pub auto: bool,
+    /// How the last check or the install going on went, if worth a line.
+    pub status: String,
+    /// Doing a check or an install: nothing else can start.
+    pub busy: bool,
+    /// The channel's versions, newest first, the running one among them.
+    pub listed: Vec<String>,
+    /// The earlier versions kept here.
+    pub kept: Vec<String>,
 }
 
 /// The start of a text on one line, for a menu item.

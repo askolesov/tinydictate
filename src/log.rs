@@ -40,6 +40,10 @@ impl LocalTime {
             self.year, self.month, self.day, self.hour, self.minute, self.second
         )
     }
+    /// As `18:05`.
+    pub fn clock(&self) -> String {
+        format!("{:02}:{:02}", self.hour, self.minute)
+    }
 }
 
 pub fn local_time() -> LocalTime {

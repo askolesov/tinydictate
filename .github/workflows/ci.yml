@@ -1,0 +1,21 @@
+# Every push and pull request: formatting, lints and tests.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update --no-self-update stable && rustup default stable && rustup component add rustfmt clippy
+      - run: scripts/fetch-engine.sh
+      - run: cargo fmt --check
+      - run: cargo clippy --release --locked --all-targets -p tinydictate -- -D warnings
+      - run: cargo test --release --locked

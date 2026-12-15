@@ -7,6 +7,7 @@ use global_hotkey::hotkey::Code;
 use serde::{Deserialize, Serialize};
 
 use crate::recognizer::LANGUAGES;
+use crate::update::Channel;
 use crate::{files, log};
 
 /// The key that, with ⌘⇧, starts and stops a dictation.
@@ -48,6 +49,9 @@ pub struct Settings {
     pub ask_to_stop_when_quiet: bool,
     /// The model's language codes of one of `LANGUAGES`, as `["ru", "en"]`.
     pub language: Vec<String>,
+    pub update_channel: Channel,
+    /// Look for a newer release at each start and once a day; going back to an earlier version turns it off.
+    pub check_updates: bool,
 }
 
 impl Default for Settings {
@@ -58,6 +62,8 @@ impl Default for Settings {
             live_text: true,
             ask_to_stop_when_quiet: true,
             language: codes(0),
+            update_channel: Channel::Stable,
+            check_updates: true,
         }
     }
 }
@@ -104,9 +110,12 @@ mod tests {
             live_text: false,
             ask_to_stop_when_quiet: false,
             language: vec!["en".to_owned()],
+            update_channel: Channel::ReleaseCandidate,
+            check_updates: false,
         };
         let text = serde_json::to_string(&settings).unwrap();
         assert!(text.contains("\"cmd+shift+s\""));
+        assert!(text.contains("\"rc\""));
         assert_eq!(serde_json::from_str::<Settings>(&text).unwrap(), settings);
         assert_eq!(settings.language_index(), 1);
     }

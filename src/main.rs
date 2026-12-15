@@ -16,6 +16,7 @@ mod paste;
 mod recognizer;
 mod settings;
 mod transcript;
+mod update;
 mod wav;
 
 use std::path::PathBuf;
@@ -35,12 +36,13 @@ use tray_icon::menu::MenuEvent;
 use audio::{Source, Timeline};
 use files::Saved;
 use meeting::{Header, LIVE, REDOING, SPEAKERS};
-use menu::{Action, MEETING_KEY, MODIFIERS, Tray};
+use menu::{Action, MEETING_KEY, MODIFIERS, Tray, UpdatesView};
 use model::Model;
 use overlay::Overlay;
 use recognizer::{Command, LANGUAGES, Update};
 use settings::{Settings, Shortcut};
 use transcript::Transcript;
+use update::Release;
 use wav::Wav;
 
 /// How long after the paste Return is pressed, when a dictation is ended with Return.
@@ -51,6 +53,8 @@ const RESTORE_AFTER: Duration = Duration::from_millis(500);
 const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// How often the menu looks whether the app has Accessibility access.
 const ACCESS_CHECK_EVERY: Duration = Duration::from_secs(3);
+/// How often the releases are looked at, when the settings say so.
+const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A microphone that has given no sound this long after the start is probably not allowed: the panel says so.
 const MIC_SILENT_FOR: Duration = Duration::from_secs(5);
 /// A meeting in which I have spoken but nothing played on the Mac for this long probably can't tap the Mac's sound.
@@ -92,6 +96,17 @@ enum UserEvent {
     CheckAccess,
     /// The model's next step: downloaded, loaded, or failed.
     Model(Model),
+    /// The releases on GitHub, or why they couldn't be listed.
+    UpdatesChecked(Result<Vec<Release>, String>),
+    /// How an install goes.
+    UpdateStep(String),
+    /// An install ended: the app to restart into, or why not.
+    Installed {
+        tag: String,
+        result: Result<PathBuf, String>,
+    },
+    /// Time for the daily look at the releases.
+    UpdateTick,
     /// Time to see whether the microphone of the session of this number has given sound.
     MicCheck(u64),
     /// Press Return after a paste: the dictation was ended with Return.
@@ -199,6 +214,14 @@ struct App {
     sessions: u64,
     /// The settings; the menu shows them.
     settings: Settings,
+    /// The releases the last check found.
+    releases: Vec<Release>,
+    /// How the last check or the install going on went, for the Updates menu.
+    update_status: String,
+    /// A check or an install runs.
+    update_busy: bool,
+    /// The newest release the panel has announced, not to announce it again.
+    announced: Option<String>,
     /// How many meetings are being transcribed again.
     transcribing: u32,
     /// Counts the messages shown, so that an old one's timer doesn't hide a newer one.
@@ -273,6 +296,10 @@ impl App {
             submit_key,
             session: None,
             sessions: 0,
+            releases: Vec::new(),
+            update_status: String::new(),
+            update_busy: false,
+            announced: None,
             transcribing: 0,
             notice_number: 0,
             notice_showing: false,
@@ -284,6 +311,11 @@ impl App {
         };
         app.tray.show_recent(&app.recent);
         app.prepare_model();
+        app.show_updates();
+        if app.settings.check_updates {
+            app.check_updates();
+        }
+        app.after(UPDATE_CHECK_EVERY, UserEvent::UpdateTick);
         if let Err(e) = dictation_key {
             let shortcut = app.settings.dictation_shortcut.title();
             log::line(&format!("hotkey {shortcut}: {e}"));
@@ -318,6 +350,92 @@ impl App {
             Model::Ready(_) => self.recover_meetings(),
             Model::Failed(e) => self.notify(&format!("The model {}. Settings → Model tries again.", fail_text(e))),
             Model::Downloading(_) | Model::Loading => {}
+        }
+    }
+
+    /// Shows the updates as they stand in the menu.
+    fn show_updates(&mut self) {
+        let view = UpdatesView {
+            channel: self.settings.update_channel,
+            auto: self.settings.check_updates,
+            status: self.update_status.clone(),
+            busy: self.update_busy,
+            listed: update::listed(&self.releases, self.settings.update_channel),
+            kept: update::kept(),
+        };
+        self.tray.show_updates(&view);
+    }
+
+    /// Lists the releases, in the background.
+    fn check_updates(&mut self) {
+        if update::CURRENT.is_none() || self.update_busy {
+            return;
+        }
+        self.update_busy = true;
+        self.update_status = "Checking…".to_owned();
+        self.show_updates();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new().name("update check".into()).spawn(move || {
+            let _ = proxy.send_event(UserEvent::UpdatesChecked(update::fetch()));
+        });
+        if let Err(e) = spawned {
+            self.updates_checked(Err(e.to_string()));
+        }
+    }
+
+    fn updates_checked(&mut self, result: Result<Vec<Release>, String>) {
+        self.update_busy = false;
+        match result {
+            Ok(releases) => {
+                log::line(&format!("update check: {} releases", releases.len()));
+                self.releases = releases;
+                self.update_status = format!("Checked at {}", log::local_time().clock());
+            }
+            Err(e) => {
+                log::line(&format!("update check: {e}"));
+                self.update_status = format!("Check failed: {e}");
+            }
+        }
+        self.show_updates();
+        let newest = update::listed(&self.releases, self.settings.update_channel).into_iter().next();
+        if let (Some(tag), Some(current)) = (newest, update::CURRENT)
+            && update::newer(&tag, current)
+            && self.announced.as_ref() != Some(&tag)
+        {
+            self.notify(&format!("tinydictate {tag} is out: Updates → {tag} installs it."));
+            self.announced = Some(tag);
+        }
+    }
+
+    /// Installs `tag`, newer or older, once confirmed, and restarts into it; not while recording.
+    fn install(&mut self, tag: String) {
+        if self.session.is_some() {
+            return self.notify("Stop the recording first, then install.");
+        }
+        let back = update::CURRENT.is_some_and(|c| update::newer(c, &tag));
+        let detail = if back {
+            "tinydictate restarts in the earlier version. Automatic update checks are turned off, so it isn't \
+             updated again unasked."
+        } else {
+            "tinydictate restarts in the new version."
+        };
+        let verb = if back { "Go back" } else { "Update" };
+        if !overlay::ask(self.mtm, &format!("{verb} to {tag}?"), detail, &format!("{verb} and restart"), "Cancel") {
+            return;
+        }
+        self.update_busy = true;
+        self.show_updates();
+        let proxy = self.proxy.clone();
+        let spawned = std::thread::Builder::new().name("update".into()).spawn(move || {
+            let p = proxy.clone();
+            let result = update::install(&tag, &move |step| {
+                let _ = p.send_event(UserEvent::UpdateStep(step));
+            });
+            let _ = proxy.send_event(UserEvent::Installed { tag, result });
+        });
+        if let Err(e) = spawned {
+            self.update_busy = false;
+            self.notify(&format!("Can't install: {e}"));
         }
     }
 
@@ -374,6 +492,18 @@ impl App {
                 }
                 Some(Action::Shortcut(shortcut)) => self.set_dictation_shortcut(shortcut),
                 Some(Action::RequestAccess) => paste::ask_again(),
+                Some(Action::CheckUpdates) => self.check_updates(),
+                Some(Action::AutoUpdates(on)) => {
+                    self.settings.check_updates = on;
+                    self.save_settings();
+                    self.show_updates();
+                }
+                Some(Action::Channel(channel)) => {
+                    self.settings.update_channel = channel;
+                    self.save_settings();
+                    self.show_updates();
+                }
+                Some(Action::Install(tag)) => self.install(tag),
                 Some(Action::RetryModel) => {
                     if matches!(self.model, Model::Failed(_)) {
                         self.prepare_model();
@@ -455,6 +585,35 @@ impl App {
             }
             UserEvent::CheckAccess => self.tray.set_access(paste::allowed(false)),
             UserEvent::Model(model) => self.set_model(model),
+            UserEvent::UpdatesChecked(result) => self.updates_checked(result),
+            UserEvent::UpdateStep(step) => {
+                self.update_status = step;
+                self.show_updates();
+            }
+            UserEvent::Installed { tag, result } => match result {
+                Ok(bundle) => {
+                    // Going back turns automatic checks off, so the version left isn't offered again unasked.
+                    if update::CURRENT.is_some_and(|c| update::newer(c, &tag)) {
+                        self.settings.check_updates = false;
+                        self.save_settings();
+                    }
+                    update::relaunch(&bundle);
+                    *control_flow = ControlFlow::Exit;
+                }
+                Err(e) => {
+                    log::line(&format!("installing {tag}: {e}"));
+                    self.update_busy = false;
+                    self.update_status = format!("Installing {tag} failed: {e}");
+                    self.show_updates();
+                    self.notify(&self.update_status.clone());
+                }
+            },
+            UserEvent::UpdateTick => {
+                if self.settings.check_updates {
+                    self.check_updates();
+                }
+                self.after(UPDATE_CHECK_EVERY, UserEvent::UpdateTick);
+            }
             UserEvent::MicCheck(number) => {
                 if self.session.as_ref().is_some_and(|s| s.number == number && !s.stopping && !s.tracks[0].hearing) {
                     self.notify(

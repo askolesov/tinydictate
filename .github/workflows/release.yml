@@ -1,0 +1,47 @@
+# A v* tag builds the Mac app and publishes it as a release: the app updates itself from these (src/update.rs). A
+# release candidate (v1.2.3-rc.N) is a pre-release, offered only on the Release candidate channel. Run it by hand to
+# try the build without publishing.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: The tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          tag=${GITHUB_REF_NAME#v}
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [ "${tag%%-rc.*}" != "$cargo" ]; then
+            echo "tag $GITHUB_REF_NAME doesn't match version $cargo in Cargo.toml"; exit 1
+          fi
+      - run: rustup update --no-self-update stable && rustup default stable
+      - run: scripts/fetch-engine.sh
+      - run: cargo test --release --locked
+      - name: Build
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then make zip RELEASE="$GITHUB_REF_NAME"; else make zip; fi
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: out/*
+      - name: Publish
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            gh release create "$GITHUB_REF_NAME" out/* --generate-notes --prerelease --latest=false
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --generate-notes
+          fi

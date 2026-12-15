@@ -41,6 +41,24 @@ repository at the commit the engine is built from, each file checked against its
 loads, the menu bar icon is blue, recording can't start (the shortcuts say how far it got) and **Settings → Model**
 shows the percentage; if it fails, that item tries again. Later starts only load it (about 2 seconds).
 
+## Install and update
+
+Download `tinydictate-mac.zip` from the [latest release](https://github.com/askolesov/tinydictate/releases/latest)
+(Apple Silicon), unzip it, move `tinydictate.app` to Applications and open it: the first time, right-click → Open
+(it is signed ad hoc, not by a known developer).
+
+It updates itself, as claude-mux does. **Updates** in the menu:
+- the version running, and **Check for updates now**; **Check automatically every day** (on by default) looks at
+  each start and once a day, and the panel says when a newer release is out.
+- **Channel**: Stable (stable releases) or Release candidate (every release, `v1.2.3-rc.N` too), newest first.
+- the channel's versions: a newer one is **update and restart**, an older one **go back**; the two versions last
+  replaced are kept in `~/.tinydictate/versions/`, so going back to them needs no download. Going back turns the
+  automatic checks off, so the version left isn't offered again unasked.
+
+Each install is checked against the release's `checksums.txt`, and the menu bar app restarts into it (not while
+recording). Each version is signed anew, so after an update Accessibility needs **Settings → Accessibility →
+Request…** again, and the Microphone may ask again.
+
 ## Where things are kept
 
 `~/.tinydictate/` (the menu opens it):
@@ -49,8 +67,9 @@ shows the percentage; if it fails, that item tries again. Later starts only load
 |---|---|
 | `dictations/<date time>.wav`, `.txt` | each dictation's audio (16 kHz mono) and text; the last 500 are kept |
 | `meetings/<date time>/` | `me.wav`, `them.wav` and `transcript.md`; never removed |
-| `models/` | the recognition model, downloaded at the first start |
+| `models/<commit>/` | the recognition model of the engine's commit, downloaded at the first start |
 | `settings.json` | the settings chosen in the menu, and the language |
+| `versions/<version>/` | the two versions last replaced by an update, to go back to |
 
 Audio is written while it is spoken (a crash loses at most the last second), text as its words become final. A
 dictation or meeting under a second with no words is not kept.
@@ -65,6 +84,7 @@ Needs Rust and the Xcode command line tools.
 
 ```sh
 make install   # fetches the engine, builds dist/tinydictate.app, copies it to /Applications and starts it
+make zip RELEASE=v1.2.3   # a release build zipped, with its checksums, in out/
 make run       # runs it from the repo
 cargo test
 ```
@@ -72,6 +92,10 @@ cargo test
 `scripts/fetch-engine.sh` fetches tinyasr at a pinned commit into `vendor/`, with only this app's models, gzipped; the
 app downloads its own copy at its first start (`src/model.rs`, whose pinned commit and checksums a test compares with
 these).
+
+A build from the repo is a development build: it doesn't update itself. A release is made by pushing a tag `v1.2.3`
+(its version must be Cargo.toml's) or `v1.2.3-rc.N` for a release candidate: CI tests, builds and publishes it
+(`.github/workflows/release.yml`).
 
 ## Permissions
 
@@ -95,6 +119,7 @@ Settings looks allowed but isn't, and switching it off and on doesn't help; only
 | `src/meeting.rs` | a meeting's transcript file and its full-context pass |
 | `src/audio.rs` | the microphone or what the Mac plays (cpal), down to 16 kHz mono, kept in time |
 | `src/model.rs` | the model's download at the first start, and its load |
+| `src/update.rs` | updates: the releases on GitHub, channels, installing a newer or an older version |
 | `src/recognizer.rs` | the models and languages; a live tinyasr session per track; the pass over a file |
 | `src/wav.rs` | a thread per track that writes its WAV as audio comes |
 | `src/transcript.rs` | a track's words; two tracks merged into a meeting transcript |

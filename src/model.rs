@@ -1,6 +1,7 @@
-//! The recognition models: downloaded at the first start into `~/.tinydictate/models/`, then loaded, on a thread of
-//! their own. They come from tinyasr's repository at the commit the engine is built from, each file checked against its
-//! SHA-256 before it is unpacked; a file is under its own name only once it is whole and checked.
+//! The recognition models: downloaded at the first start into `~/.tinydictate/models/<engine commit>/` (versions of
+//! the app built on different commits each have their own), then loaded, on a thread of their own. They come from
+//! tinyasr's repository at the commit the engine is built from, each file checked against its SHA-256 before it is
+//! unpacked; a file is under its own name only once it is whole and checked.
 
 use std::fs;
 use std::io;
@@ -72,7 +73,7 @@ impl Model {
 /// Downloads the models that aren't there yet and loads them, on a thread of its own; `report` is told each step.
 pub fn prepare(report: impl Fn(Model) + Send + 'static) {
     let spawned = thread::Builder::new().name("model".into()).spawn(move || {
-        let dir = files::models();
+        let dir = files::models().join(REV);
         let model = match download(&dir, &report) {
             Ok(()) => {
                 report(Model::Loading);
