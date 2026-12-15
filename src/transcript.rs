@@ -1,5 +1,7 @@
 //! Text from recognition: a track's words as they come, and a meeting's two tracks merged into one transcript.
 
+use std::fmt::Write;
+
 use tinyasr::{Event, Word};
 
 /// A silence longer than this between two words starts a new line of a meeting's transcript.
@@ -17,7 +19,7 @@ pub struct Applied {
 /// A track's words: final ones and the guess at the rest.
 #[derive(Default)]
 pub struct Transcript {
-    pub committed: Vec<Word>,
+    committed: Vec<Word>,
     partial: Vec<Word>,
 }
 
@@ -59,7 +61,7 @@ impl Transcript {
 }
 
 /// A meeting's speakers' words merged into lines in time order: `[00:12:31] Me: …`.
-pub fn merge(tracks: &[(&str, &[Word])]) -> String {
+pub fn merge<'a, W: IntoIterator<Item = &'a Word>>(tracks: impl IntoIterator<Item = (&'a str, W)>) -> String {
     let mut lines: Vec<(f32, &str, String)> = Vec::new();
     for (speaker, words) in tracks {
         for (start, text) in utterances(words) {
@@ -67,22 +69,20 @@ pub fn merge(tracks: &[(&str, &[Word])]) -> String {
         }
     }
     lines.sort_by(|a, b| a.0.total_cmp(&b.0));
-    lines.into_iter().map(|(start, speaker, text)| format!("[{}] {speaker}: {text}\n", clock(start as u64))).collect()
+    let mut out = String::new();
+    for (start, speaker, text) in lines {
+        let _ = writeln!(out, "[{}] {speaker}: {text}", clock(start as u64));
+    }
+    out
 }
 
 /// The speakers' transcripts merged: their final words, and with `guesses`, the words not final yet too (for the live
 /// panel).
 pub fn merge_transcripts(tracks: &[(&str, &Transcript)], guesses: bool) -> String {
-    let words: Vec<Vec<Word>> = tracks
-        .iter()
-        .map(
-            |(_, t)| {
-                if guesses { t.committed.iter().chain(&t.partial).cloned().collect() } else { t.committed.clone() }
-            },
-        )
-        .collect();
-    let tracks: Vec<(&str, &[Word])> = tracks.iter().zip(&words).map(|((s, _), w)| (*s, w.as_slice())).collect();
-    merge(&tracks)
+    merge(tracks.iter().map(|(speaker, t)| {
+        let partial: &[Word] = if guesses { &t.partial } else { &[] };
+        (*speaker, t.committed.iter().chain(partial))
+    }))
 }
 
 /// Seconds as `00:12:31`.
@@ -91,7 +91,7 @@ pub fn clock(secs: u64) -> String {
 }
 
 /// A track's words in stretches of speech: each one's start and text. A stretch ends at a pause or a paragraph break.
-fn utterances(words: &[Word]) -> Vec<(f32, String)> {
+fn utterances<'a>(words: impl IntoIterator<Item = &'a Word>) -> Vec<(f32, String)> {
     let mut out: Vec<(f32, Vec<&Word>)> = Vec::new();
     let mut last_end = f32::NEG_INFINITY;
     for w in words {
@@ -132,7 +132,7 @@ mod tests {
         let me = [word("Hello", 0.0), word("there.", 0.4), word("Bye.", 10.0)];
         let them = [word("Hi!", 2.0)];
         assert_eq!(
-            merge(&[("Me", &me), ("Them", &them)]),
+            merge([("Me", me.iter()), ("Them", them.iter())]),
             "[00:00:00] Me: Hello there.\n[00:00:02] Them: Hi!\n[00:00:10] Me: Bye.\n"
         );
     }

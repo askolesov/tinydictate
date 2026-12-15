@@ -5,10 +5,10 @@ Dictation and meeting recording for macOS, recognized on the Mac itself: a menu 
 dictation and voice-message transcription.
 
 **Dictation**
-- **⌘⇧S** starts dictating; **⌘⇧S** again stops, and the text is pasted where the cursor is.
-- **Esc** while dictating drops it (what was said stays saved); **Return** stops it, pastes and presses Return (sends a message in one go).
-- The panel says "Opening the microphone…" until the microphone delivers sound, then "Listening…".
-- The text appears in a panel at the bottom of the screen as you speak.
+- **⌘⇧D** starts dictating; **⌘⇧D** again stops, and the text is pasted where the cursor is.
+  **Settings → Dictation shortcut** switches it to **⌘⇧S**.
+- **Esc** while dictating drops it (what was said stays saved); **Return** stops it, pastes and presses Return
+  (sends a message in one go).
 - **Recent dictations** in the menu: the last 10, a click copies one to the clipboard.
 
 **Meetings**
@@ -16,12 +16,23 @@ dictation and voice-message transcription.
   plays ("Them", through a Core Audio process tap; macOS 14.2+, asks for system audio access).
 - Each track is recognized live; when the meeting ends both are recognized again, whole, with full
   context, and merged by time into `transcript.md`: `[00:12:31] Me: …` / `[00:12:40] Them: …`.
-  If the app quits (or crashes) before that pass ends, it runs again at the next start.
+  If the app quits (or crashes) while recording or before that pass ends, it runs at the next start. If the pass
+  fails, the live transcript stays (its header says so) and the pass isn't tried again; if one track can't be read,
+  the final transcript leaves it out and the live one is kept as `transcript-live.md`.
 - While a meeting is transcribed again the menu bar icon turns amber and the menu shows how far it got.
-- **Settings → Show live text in meetings** turns the panel on or off, also mid-meeting.
+- If I have spoken for 2 minutes and nothing was heard from what the Mac plays, the panel says so: system audio
+  recording is probably not allowed.
 - If no word is recognized on either track for 5 minutes, the app asks whether the meeting has
   ended; "Keep recording" silences the question for 10 minutes. **Settings → Ask to stop when a meeting goes
   quiet** turns the question off, also mid-meeting.
+
+**The panel** at the bottom of the screen shows the text as it is recognized, for dictations and meetings: "Opening
+the microphone…" until the microphone delivers sound, then "Listening…", then the words. If the microphone gives no
+sound for 5 seconds, it says to check the Microphone permission.
+- **Settings → Show live text** turns the live text on or off, also mid-way; with it off, the red menu bar icon is
+  what shows that recording runs. Warnings ("Not saved to disk", a lost track) are shown either way.
+- **Settings → Compact live text** makes the panel about 2.5 times narrower and one line high: the end of what is
+  being said, enough to see that recognition runs. Messages still show whole. Also mid-way.
 
 Language: Russian, English, or both (menu). Model: `en-ru-uk` (63M parameters, ~40 MB).
 
@@ -33,9 +44,10 @@ Language: Russian, English, or both (menu). Model: `en-ru-uk` (63M parameters, ~
 |---|---|
 | `dictations/<date time>.wav`, `.txt` | each dictation's audio (16 kHz mono) and text; the last 500 are kept |
 | `meetings/<date time>/` | `me.wav`, `them.wav` and `transcript.md`; never removed |
+| `settings.json` | the settings chosen in the menu, and the language |
 
-Audio and text are written while they are spoken: a crash loses at most the last second. A dictation
-under a second with no text is not kept.
+Audio is written while it is spoken (a crash loses at most the last second), text as its words become final. A
+dictation or meeting under a second with no words is not kept.
 
 The log is `~/Library/Logs/tinydictate.log`. If the microphone's input turns to pure zeros mid-way
 (AirPods drop their voice link this way when they get into a bad state; putting them back in the
@@ -56,12 +68,15 @@ models) and unpacks the models into `models/`.
 
 ## Permissions
 
-- **Microphone**: asked on the first dictation or meeting.
+The build is signed ad hoc, so after every rebuild macOS sees a new app: an entry left by the old build in System
+Settings looks allowed but isn't, and switching it off and on doesn't help; only removing it does.
+
+- **Microphone**: asked on the first dictation or meeting. After a rebuild: `tccutil reset Microphone
+  com.askolesov.tinydictate`, then allow it at the next dictation.
 - **System audio recording**: asked on the first meeting.
-- **Accessibility** (System Settings → Privacy & Security → Accessibility): needed to paste the
-  text (the app presses ⌘V); without it the text is left on the clipboard. The build is signed ad
-  hoc, so after every rebuild macOS sees a new app: `tccutil reset Accessibility
-  com.askolesov.tinydictate` (and `Microphone`), then allow it again.
+- **Accessibility** (pasting; the app presses ⌘V): asked at the first start; without it the text is left on the
+  clipboard. **Settings → Accessibility** shows whether it is allowed; if not, **Request…** removes the old entry and
+  asks again.
 
 ## How it works
 
@@ -69,14 +84,15 @@ models) and unpacks the models into `models/`.
 |---|---|
 | `src/main.rs` | the hotkeys, sessions (a dictation or a meeting) and their tracks |
 | `src/menu.rs` | the menu bar icon and menu |
+| `src/settings.rs` | the settings chosen in the menu, kept in `settings.json` |
 | `src/meeting.rs` | a meeting's transcript file and its full-context pass |
 | `src/audio.rs` | the microphone or what the Mac plays (cpal), down to 16 kHz mono, kept in time |
 | `src/recognizer.rs` | the models and languages; a live tinyasr session per track; the pass over a file |
 | `src/wav.rs` | a thread per track that writes its WAV as audio comes |
 | `src/transcript.rs` | a track's words; two tracks merged into a meeting transcript |
-| `src/files.rs` | where dictations and meetings are kept |
+| `src/files.rs` | where dictations, meetings and the settings are kept |
 | `src/overlay.rs` | the panel with the text (an `NSPanel` that never takes focus), the yes/no dialog |
-| `src/paste.rs` | the paste: clipboard, ⌘V, then the old clipboard back unless something was copied since |
+| `src/paste.rs` | the paste: clipboard, ⌘V, the old clipboard back unless something was copied since; Accessibility |
 | `src/log.rs` | the log file and local time |
 
 ## License

@@ -1,4 +1,5 @@
 APP := dist/tinydictate.app
+VERSION := $(shell sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)
 
 .PHONY: app install run clean
 
@@ -8,6 +9,8 @@ app:
 	rm -rf $(APP)
 	mkdir -p $(APP)/Contents/MacOS $(APP)/Contents/Resources/models
 	cp bundle/Info.plist $(APP)/Contents/
+	plutil -replace CFBundleVersion -string $(VERSION) $(APP)/Contents/Info.plist
+	plutil -replace CFBundleShortVersionString -string $(VERSION) $(APP)/Contents/Info.plist
 	cp target/release/tinydictate $(APP)/Contents/MacOS/
 	cp $(filter-out %.tmp,$(wildcard models/*)) $(APP)/Contents/Resources/models/
 	codesign --force --sign - --identifier com.askolesov.tinydictate $(APP)

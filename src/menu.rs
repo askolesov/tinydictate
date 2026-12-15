@@ -5,13 +5,13 @@ use tray_icon::menu::accelerator::Accelerator;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
+use crate::Kind;
 use crate::files::Saved;
 use crate::recognizer::LANGUAGES;
+use crate::settings::{Settings, Shortcut};
 
 /// The hotkeys' modifiers, ⌘⇧.
 pub const MODIFIERS: Modifiers = Modifiers::META.union(Modifiers::SHIFT);
-/// ⌘⇧S starts and stops a dictation.
-pub const DICTATION_KEY: Code = Code::KeyS;
 /// ⌘⇧M starts and stops a meeting recording.
 pub const MEETING_KEY: Code = Code::KeyM;
 /// How much of a past dictation its menu item shows.
@@ -27,21 +27,22 @@ const TRANSCRIBING: [u8; 4] = [235, 160, 20, 255];
 pub enum Action {
     Dictation,
     Meeting,
-    /// The "show live text in meetings" setting changed.
-    LiveText,
+    /// "Show live text" switched on or off.
+    LiveText(bool),
+    /// "Compact live text" switched on or off.
+    Compact(bool),
+    /// "Ask to stop when a meeting goes quiet" switched on or off.
+    AskToStop(bool),
+    /// A dictation shortcut chosen; shown once `set_shortcut` says it is in use.
+    Shortcut(Shortcut),
+    /// Ask for Accessibility access again.
+    RequestAccess,
+    /// The `i`th of `LANGUAGES` chosen; shown by `set_language`.
     Language(usize),
     /// Copy the recent dictation of this index.
     Recent(usize),
     OpenFolder,
     Quit,
-}
-
-/// What is running, for the menu: a dictation, a meeting, or nothing.
-#[derive(Clone, Copy, PartialEq)]
-pub enum Running {
-    Nothing,
-    Dictation,
-    Meeting,
 }
 
 pub struct Tray {
@@ -51,35 +52,57 @@ pub struct Tray {
     status_item: MenuItem,
     dictation_item: MenuItem,
     meeting_item: MenuItem,
+    shortcut_items: Vec<CheckMenuItem>,
+    /// Whether the app may paste (Accessibility access); a click asks for it when not.
+    access_item: MenuItem,
     live_item: CheckMenuItem,
+    compact_item: CheckMenuItem,
     ask_item: CheckMenuItem,
     language_items: Vec<CheckMenuItem>,
     recent_menu: Submenu,
     recent_ids: Vec<MenuId>,
     folder_item: MenuItem,
     quit_item: MenuItem,
-    running: Running,
+    /// What is recording, if anything.
+    running: Option<Kind>,
     transcribing: bool,
 }
 
 impl Tray {
-    pub fn new() -> Tray {
-        let dictation_item = MenuItem::new("Start dictation", true, Some(Accelerator::new(MODIFIERS, DICTATION_KEY)));
+    /// The menu, showing these settings. The clicks report the settings' new values, but the app holds them.
+    pub fn new(settings: &Settings) -> Tray {
+        let shortcut = settings.dictation_shortcut;
+        let dictation_item = MenuItem::new("Start dictation", true, Some(Accelerator::new(MODIFIERS, shortcut.code())));
         let meeting_item =
             MenuItem::new("Start meeting recording", true, Some(Accelerator::new(MODIFIERS, MEETING_KEY)));
-        let live_item = CheckMenuItem::new("Show live text in meetings", true, true, None);
-        let ask_item = CheckMenuItem::new("Ask to stop when a meeting goes quiet", true, true, None);
+        let shortcut_items: Vec<CheckMenuItem> =
+            Shortcut::ALL.iter().map(|s| CheckMenuItem::new(s.title(), true, *s == shortcut, None)).collect();
+        let live_item = CheckMenuItem::new("Show live text", true, settings.live_text, None);
+        let compact_item = CheckMenuItem::new("Compact live text", true, settings.compact, None);
+        let ask_item =
+            CheckMenuItem::new("Ask to stop when a meeting goes quiet", true, settings.ask_to_stop_when_quiet, None);
+        let language = settings.language_index();
         let language_items: Vec<CheckMenuItem> = LANGUAGES
             .iter()
             .enumerate()
-            .map(|(i, (title, _))| CheckMenuItem::new(*title, true, i == 0, None))
+            .map(|(i, (title, _))| CheckMenuItem::new(*title, true, i == language, None))
             .collect();
         let recent_menu = Submenu::new("Recent dictations", true);
         let folder_item = MenuItem::new("Open tinydictate folder", true, None);
         let quit_item = MenuItem::new("Quit", true, None);
-        let settings = Submenu::new("Settings", true);
-        settings.append(&live_item).expect("menu");
-        settings.append(&ask_item).expect("menu");
+        let shortcut_menu = Submenu::new("Dictation shortcut", true);
+        for item in &shortcut_items {
+            shortcut_menu.append(item).expect("menu");
+        }
+        let access_item = MenuItem::new("Accessibility", false, None);
+        let settings_menu = Submenu::new("Settings", true);
+        settings_menu.append(&access_item).expect("menu");
+        settings_menu.append(&PredefinedMenuItem::separator()).expect("menu");
+        settings_menu.append(&shortcut_menu).expect("menu");
+        settings_menu.append(&PredefinedMenuItem::separator()).expect("menu");
+        settings_menu.append(&live_item).expect("menu");
+        settings_menu.append(&compact_item).expect("menu");
+        settings_menu.append(&ask_item).expect("menu");
 
         let menu = Menu::new();
         menu.append(&dictation_item).expect("menu");
@@ -91,14 +114,14 @@ impl Tray {
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
         menu.append(&recent_menu).expect("menu");
         menu.append(&folder_item).expect("menu");
-        menu.append(&settings).expect("menu");
+        menu.append(&settings_menu).expect("menu");
         menu.append(&PredefinedMenuItem::separator()).expect("menu");
         menu.append(&quit_item).expect("menu");
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
             .with_icon_templated(icon(IDLE))
-            .with_tooltip("tinydictate: ⌘⇧S dictation, ⌘⇧M meeting")
+            .with_tooltip(tooltip(shortcut))
             .build()
             .expect("menu bar item");
         Tray {
@@ -107,59 +130,89 @@ impl Tray {
             status_item: MenuItem::new("", false, None),
             dictation_item,
             meeting_item,
+            shortcut_items,
+            access_item,
             live_item,
+            compact_item,
             ask_item,
             language_items,
             recent_menu,
             recent_ids: Vec::new(),
             folder_item,
             quit_item,
-            running: Running::Nothing,
+            running: None,
             transcribing: false,
         }
     }
 
-    /// What a click on the menu item `id` asks for; a language click also checks that language.
+    /// What a click on the menu item `id` asks for.
     pub fn action(&self, id: &MenuId) -> Option<Action> {
         if id == self.dictation_item.id() {
             Some(Action::Dictation)
         } else if id == self.meeting_item.id() {
             Some(Action::Meeting)
         } else if id == self.live_item.id() {
-            Some(Action::LiveText)
+            Some(Action::LiveText(self.live_item.is_checked()))
+        } else if id == self.compact_item.id() {
+            Some(Action::Compact(self.compact_item.is_checked()))
+        } else if id == self.ask_item.id() {
+            Some(Action::AskToStop(self.ask_item.is_checked()))
+        } else if id == self.access_item.id() {
+            Some(Action::RequestAccess)
+        } else if let Some(i) = self.shortcut_items.iter().position(|item| item.id() == id) {
+            Some(Action::Shortcut(Shortcut::ALL[i]))
         } else if id == self.folder_item.id() {
             Some(Action::OpenFolder)
         } else if id == self.quit_item.id() {
             Some(Action::Quit)
         } else if let Some(i) = self.language_items.iter().position(|item| item.id() == id) {
-            for (j, item) in self.language_items.iter().enumerate() {
-                item.set_checked(j == i);
-            }
             Some(Action::Language(i))
         } else {
             self.recent_ids.iter().position(|item| item == id).map(Action::Recent)
         }
     }
 
-    pub fn shows_live_text(&self) -> bool {
-        self.live_item.is_checked()
+    /// Shows whether the app may paste: allowed, or not, with the item that asks for it.
+    pub fn set_access(&self, allowed: bool) {
+        self.access_item.set_text(if allowed {
+            "Accessibility: allowed ✓"
+        } else {
+            "Accessibility: not allowed — Request…"
+        });
+        self.access_item.set_enabled(!allowed);
     }
 
-    pub fn asks_to_stop(&self) -> bool {
-        self.ask_item.is_checked()
+    /// Checks the `i`th of `LANGUAGES`, and only it.
+    pub fn set_language(&self, i: usize) {
+        for (j, item) in self.language_items.iter().enumerate() {
+            item.set_checked(j == i);
+        }
+    }
+
+    /// Shows the dictation shortcut in use: its check mark, the dictation item's key and the tooltip.
+    pub fn set_shortcut(&self, shortcut: Shortcut) {
+        for (item, s) in self.shortcut_items.iter().zip(Shortcut::ALL) {
+            item.set_checked(s == shortcut);
+        }
+        let _ = self.dictation_item.set_accelerator(Some(Accelerator::new(MODIFIERS, shortcut.code())));
+        let _ = self.tray.set_tooltip(Some(tooltip(shortcut)));
     }
 
     /// Shows what runs: the items' titles, which can be used, and the icon.
-    pub fn set_running(&mut self, running: Running) {
+    pub fn set_running(&mut self, running: Option<Kind>) {
         self.running = running;
-        self.dictation_item.set_text(if running == Running::Dictation { "Stop dictation" } else { "Start dictation" });
-        self.meeting_item.set_text(if running == Running::Meeting {
+        self.dictation_item.set_text(if running == Some(Kind::Dictation) {
+            "Stop dictation"
+        } else {
+            "Start dictation"
+        });
+        self.meeting_item.set_text(if running == Some(Kind::Meeting) {
             "Stop meeting recording"
         } else {
             "Start meeting recording"
         });
-        self.dictation_item.set_enabled(running != Running::Meeting);
-        self.meeting_item.set_enabled(running != Running::Dictation);
+        self.dictation_item.set_enabled(running != Some(Kind::Meeting));
+        self.meeting_item.set_enabled(running != Some(Kind::Dictation));
         self.show_icon();
     }
 
@@ -194,7 +247,7 @@ impl Tray {
     }
 
     fn show_icon(&self) {
-        let _ = if self.running != Running::Nothing {
+        let _ = if self.running.is_some() {
             self.tray.set_icon(Some(icon(RECORDING)))
         } else if self.transcribing {
             self.tray.set_icon(Some(icon(TRANSCRIBING)))
@@ -202,6 +255,10 @@ impl Tray {
             self.tray.set_icon_templated(Some(icon(IDLE)))
         };
     }
+}
+
+fn tooltip(shortcut: Shortcut) -> String {
+    format!("tinydictate: {} dictation, ⌘⇧M meeting", shortcut.title())
 }
 
 /// The start of a text on one line, for a menu item.

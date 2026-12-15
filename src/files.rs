@@ -1,5 +1,5 @@
-//! Where things are kept, in ~/.tinydictate: `dictations/` (each one's `<date time>.wav` and `.txt`, the last `KEEP`)
-//! and `meetings/<date time>/` (`me.wav`, `them.wav`, `transcript.md`; never removed).
+//! Where things are kept, in ~/.tinydictate: `dictations/` (each one's `<date time>.wav` and `.txt`, the last `KEEP`),
+//! `meetings/<date time>/` (`me.wav`, `them.wav`, `transcript.md`; never removed) and `settings.json`.
 
 use std::fs;
 use std::io::{self, Write};
@@ -25,13 +25,20 @@ pub struct Dictation {
 pub struct Meeting {
     pub dir: PathBuf,
     pub transcript: PathBuf,
+    /// The live transcript, kept when the final one has to leave a track out.
+    pub live_transcript: PathBuf,
     /// The microphone's track, then what the Mac played.
     pub wavs: [PathBuf; 2],
 }
 
 impl Meeting {
     fn at(dir: PathBuf) -> Meeting {
-        Meeting { transcript: dir.join("transcript.md"), wavs: [dir.join("me.wav"), dir.join("them.wav")], dir }
+        Meeting {
+            transcript: dir.join("transcript.md"),
+            live_transcript: dir.join("transcript-live.md"),
+            wavs: [dir.join("me.wav"), dir.join("them.wav")],
+            dir,
+        }
     }
 }
 
@@ -42,6 +49,10 @@ pub fn home() -> PathBuf {
 
 pub fn root() -> PathBuf {
     home().join(".tinydictate")
+}
+
+pub fn settings() -> PathBuf {
+    root().join("settings.json")
 }
 
 /// Makes room for a new dictation named `name` (a start time, as `2026-12-14 18-05-49`) and returns its files.
@@ -61,17 +72,17 @@ pub fn new_dictation(name: &str) -> io::Result<Dictation> {
 pub fn new_meeting(name: &str) -> io::Result<Meeting> {
     let dir = root().join("meetings");
     fs::create_dir_all(&dir)?;
-    let path = unused(&dir, name, |p| p.exists());
+    let path = unused(&dir, name, Path::exists);
     fs::create_dir(&path)?;
     Ok(Meeting::at(path))
 }
 
-/// The meetings whose transcript says `marker`: those whose last pass didn't finish.
-pub fn meetings_marked(marker: &str) -> Vec<Meeting> {
+/// The meetings whose transcript has one of `lines`, whole.
+pub fn meetings_marked(lines: &[String]) -> Vec<Meeting> {
     let Ok(entries) = fs::read_dir(root().join("meetings")) else { return Vec::new() };
     entries
         .filter_map(|e| Some(Meeting::at(e.ok()?.path())))
-        .filter(|m| fs::read_to_string(&m.transcript).is_ok_and(|t| t.contains(marker)))
+        .filter(|m| fs::read_to_string(&m.transcript).is_ok_and(|t| t.lines().any(|l| lines.iter().any(|m| m == l))))
         .collect()
 }
 

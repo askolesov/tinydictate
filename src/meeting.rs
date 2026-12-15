@@ -18,8 +18,10 @@ pub const SPEAKERS: [&str; 2] = ["Me", "Them"];
 /// The transcript's state while recording.
 pub const LIVE: &str = "live";
 /// The transcript's state from the end of the meeting until the full-context pass replaces it. Found at startup, it
-/// means the pass didn't finish (the app quit): it is run again.
+/// means the pass didn't finish (the app quit), as `LIVE` means the recording didn't: the pass is run.
 pub const REDOING: &str = "live (being redone with full context)";
+/// The full-context pass failed: the live transcript stays, and the pass isn't tried again at each start.
+const FAILED: &str = "live (the full-context pass failed; see the log)";
 const FINAL: &str = "final";
 
 /// What a meeting's transcript says about it.
@@ -83,25 +85,28 @@ pub fn final_pass(
             };
             if let Err(e) = &result {
                 log::line(&format!("{}: final pass: {e}", files.dir.display()));
-                set_state(&files, LIVE);
+                set_state(&files, FAILED);
             }
             done(result);
         })
         .expect("start the final pass");
 }
 
-/// The pass itself: one track at a time, so only one is in memory; a track that can't be read is left out.
+/// The pass itself: one track at a time, so only one is in memory. A track that can't be read is left out, and the
+/// live transcript, the only text of it, is kept beside the final one.
 fn redo(files: &Meeting, header: &Header, models: &Models, progress: &impl Fn(u32)) -> Result<(), String> {
     let seconds = |p: &PathBuf| std::fs::metadata(p).map_or(0.0, |m| m.len() as f32 / 2.0 / SAMPLE_RATE as f32);
     let total = files.wavs.iter().map(seconds).sum::<f32>().max(1.0);
     let mut done = 0.0;
     let mut shown = 0;
     let mut tracks: Vec<(&str, Vec<Word>)> = Vec::new();
+    let mut left_out = false;
     for (speaker, path) in SPEAKERS.into_iter().zip(&files.wavs) {
         let audio = match wav::read(path) {
             Ok(audio) => audio,
             Err(e) => {
                 log::line(&format!("{}: {e}", path.display()));
+                left_out = true;
                 continue;
             }
         };
@@ -118,9 +123,11 @@ fn redo(files: &Meeting, header: &Header, models: &Models, progress: &impl Fn(u3
     if tracks.is_empty() {
         return Err("no track could be read".to_owned());
     }
-    let tracks: Vec<(&str, &[Word])> = tracks.iter().map(|(s, w)| (*s, w.as_slice())).collect();
-    files::write_text(&files.transcript, &header.markdown(FINAL, &transcript::merge(&tracks)))
-        .map_err(|e| e.to_string())
+    if left_out {
+        std::fs::copy(&files.transcript, &files.live_transcript).map_err(|e| format!("keeping the live text: {e}"))?;
+    }
+    let text = transcript::merge(tracks.iter().map(|(speaker, words)| (*speaker, words)));
+    files::write_text(&files.transcript, &header.markdown(FINAL, &text)).map_err(|e| e.to_string())
 }
 
 /// Rewrites the state line of a meeting's transcript, keeping its lines.
@@ -144,6 +151,7 @@ mod tests {
         let files = Meeting {
             dir: PathBuf::from("/m/2026-12-14 18-05-49"),
             transcript: PathBuf::new(),
+            live_transcript: PathBuf::new(),
             wavs: [PathBuf::new(), PathBuf::new()],
         };
         let header =

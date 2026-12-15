@@ -9,9 +9,11 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_app_kit::{NSPasteboard, NSPasteboardItem, NSPasteboardType, NSPasteboardTypeString, NSPasteboardWriting};
-use objc2_foundation::{NSArray, NSData, NSString};
+use objc2_foundation::{NSArray, NSBundle, NSData, NSString};
 
-/// The key codes of V and Return (the same keys on every layout).
+use crate::log;
+
+/// The key codes of V and Return: key positions, as on a US layout (on Dvorak, the key at V's place types K).
 const KEY_V: u16 = 9;
 const KEY_RETURN: u16 = 36;
 /// Marks the pasted text as passing through, so clipboard managers don't keep it (nspasteboard.org).
@@ -19,7 +21,8 @@ const TRANSIENT_TYPE: &str = "org.nspasteboard.TransientType";
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> bool;
+    /// Returns a C `Boolean`: 0 or 1.
+    fn AXIsProcessTrustedWithOptions(options: CFDictionaryRef) -> u8;
     static kAXTrustedCheckOptionPrompt: CFStringRef;
 }
 
@@ -29,7 +32,22 @@ pub fn allowed(ask: bool) -> bool {
     let key = unsafe { CFString::wrap_under_get_rule(kAXTrustedCheckOptionPrompt) };
     let options = CFDictionary::from_CFType_pairs(&[(key, CFBoolean::from(ask))]);
     // SAFETY: a valid CFDictionary, alive for the call.
-    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) }
+    unsafe { AXIsProcessTrustedWithOptions(options.as_concrete_TypeRef()) != 0 }
+}
+
+/// Asks for Accessibility access again from scratch: the app's entry in System Settings is removed first. An entry
+/// left by an earlier build looks allowed but is not this build's (each build is signed anew), and switching it off
+/// and on doesn't help; only removing it does.
+pub fn ask_again() {
+    // Run from the repo, the app has no bundle identifier and no entry of its own.
+    if let Some(id) = NSBundle::mainBundle().bundleIdentifier() {
+        match std::process::Command::new("tccutil").args(["reset", "Accessibility", &id.to_string()]).output() {
+            Ok(out) if out.status.success() => {}
+            Ok(out) => log::line(&format!("tccutil: {}", String::from_utf8_lossy(&out.stderr).trim())),
+            Err(e) => log::line(&format!("tccutil: {e}")),
+        }
+    }
+    allowed(true);
 }
 
 /// What the clipboard held before a paste, every item in every type, and the clipboard's count of changes once the
