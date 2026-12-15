@@ -8,7 +8,7 @@ use std::ptr::{null, null_mut};
 
 use global_hotkey::hotkey::{Code, Modifiers};
 use tao::event_loop::EventLoop;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX,
     DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetTextExtentPoint32W, HDC, HFONT,
@@ -17,6 +17,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CreateMutexW};
 use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, HTTRANSPARENT, HWND_TOPMOST, IDOK, LWA_ALPHA, MA_NOACTIVATE, MB_ICONQUESTION,
@@ -61,16 +62,32 @@ pub const PASTE_PERMISSION: bool = false;
 pub const IDLE_ICON: [u8; 4] = [128, 128, 128, 255];
 /// What the panel says when the microphone gives no sound, or what the computer plays gives none in a meeting
 /// (Windows asks no permission for that: the meeting probably plays elsewhere).
-pub const MIC_SILENT_HINT: &str = "If tinydictate may not use it: Settings → Privacy & security → Microphone.";
+pub const MIC_SILENT_HINT: &str = "If tinydictate may not use it: Windows Settings → Privacy & security → Microphone.";
 pub const SYSTEM_SILENT_HINT: &str =
     "If the others are speaking, the meeting may be playing on another device than the default one.";
-/// curl comes with Windows 10 and later, in System32.
-pub const CURL: &str = "curl.exe";
-/// Starts a program without a console window.
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// curl, which comes with Windows 10 and later: from System32 by its full path (not whatever curl.exe sits next to the
+/// app), and without a console window flashing up.
+pub fn curl() -> Command {
+    use std::os::windows::process::CommandExt;
+    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    let mut curl = Command::new(root.join(r"System32\curl.exe"));
+    curl.creation_flags(CREATE_NO_WINDOW);
+    curl
+}
 
 pub fn set_idle_icon(tray: &tray_icon::TrayIcon, icon: tray_icon::Icon) {
     let _ = tray.set_icon(Some(icon));
+}
+
+/// Whether no other copy of the app runs (started at login and again by hand, say): a named mutex the first copy
+/// holds until it exits.
+pub fn first_instance() -> bool {
+    let name = wide("Local\\tinydictate");
+    // SAFETY: the name outlives the call; the mutex is kept (never closed) for as long as the app runs.
+    unsafe {
+        CreateMutexW(null(), 0, name.as_ptr());
+        GetLastError() != ERROR_ALREADY_EXISTS
+    }
 }
 
 /// Nothing to prepare: a tray app is what tao makes without a window.
@@ -325,12 +342,14 @@ pub fn ask(question: &str, detail: &str, yes: &str, no: &str) -> bool {
 /// Typing the text into the focused app: through the clipboard and a Ctrl+V, then the clipboard's text is given back.
 pub mod paste {
     use std::ptr::null_mut;
+    use std::time::Duration;
 
+    use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
         RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
     use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
@@ -341,6 +360,9 @@ pub mod paste {
 
     /// The virtual key of V: the key that types V in the current layout, as Ctrl+V means.
     const VK_V: VIRTUAL_KEY = 0x56;
+    /// How many times, and how far apart, the clipboard is tried while another app holds it: half a second in all.
+    const CLIPBOARD_TRIES: u32 = 25;
+    const CLIPBOARD_WAIT: Duration = Duration::from_millis(20);
     /// A key no keyboard has: pressed before a held Alt or Win is let go, so that letting it go opens no menu.
     const VK_NONE: VIRTUAL_KEY = 0xE8;
 
@@ -364,15 +386,18 @@ pub mod paste {
     }
 
     /// Pastes `text` into the focused app; returns the clipboard's text before, to be put back once the paste is done.
-    /// Only text comes back: an image or files on the clipboard are replaced by the pasted text.
-    pub fn paste(text: &str) -> Before {
+    /// Only text comes back: an image or files on the clipboard are replaced by the pasted text. None if the text
+    /// couldn't be put on the clipboard: then nothing is pressed, or Ctrl+V would paste what was there before.
+    pub fn paste(text: &str) -> Option<Before> {
         let before = get_text();
-        set_text(text, true);
+        if !set_text(text, true) {
+            return None;
+        }
         // SAFETY: takes nothing.
         let change = unsafe { GetClipboardSequenceNumber() };
         release_modifiers();
         press(&[VK_CONTROL, VK_V]);
-        Before { text: before, change }
+        Some(Before { text: before, change })
     }
 
     /// Puts back the clipboard's text from before a paste, unless someone copied something since.
@@ -392,19 +417,21 @@ pub mod paste {
     }
 
     fn get_text() -> Option<String> {
-        // SAFETY: the clipboard is opened and closed here; the data is read while locked, up to its terminating 0.
+        if !open_clipboard() {
+            return None;
+        }
+        // SAFETY: the clipboard is open until CloseClipboard; the data is read while locked, within its block's size
+        // (another app may have left out the terminating 0).
         unsafe {
-            if OpenClipboard(null_mut()) == 0 {
-                return None;
-            }
             let data = GetClipboardData(u32::from(CF_UNICODETEXT));
             let text = if data.is_null() {
                 None
             } else {
                 let p = GlobalLock(data).cast::<u16>();
                 let text = (!p.is_null()).then(|| {
-                    let len = (0..).take_while(|&i| *p.add(i) != 0).count();
-                    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+                    let units = std::slice::from_raw_parts(p, GlobalSize(data) / 2);
+                    let len = units.iter().position(|&u| u == 0).unwrap_or(units.len());
+                    String::from_utf16_lossy(&units[..len])
                 });
                 GlobalUnlock(data);
                 text
@@ -414,43 +441,67 @@ pub mod paste {
         }
     }
 
+    /// Opens the clipboard, trying again for a moment while another app holds it (clipboard managers, Remote Desktop
+    /// and Office do, briefly).
+    fn open_clipboard() -> bool {
+        for _ in 0..CLIPBOARD_TRIES {
+            // SAFETY: takes no window; closed by the caller.
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                return true;
+            }
+            std::thread::sleep(CLIPBOARD_WAIT);
+        }
+        false
+    }
+
     /// Puts `text` on the clipboard; `passing`, it is marked to stay out of the clipboard history and other apps'
-    /// records, as text that only passes through.
-    fn set_text(text: &str, passing: bool) {
-        let utf16 = wide(text);
-        // SAFETY: the clipboard is opened and closed here; each block is filled while locked and then owned by the
-        // clipboard.
+    /// records, as text that only passes through. Returns whether the text is there.
+    fn set_text(text: &str, passing: bool) -> bool {
+        if !open_clipboard() {
+            return false;
+        }
+        // SAFETY: the clipboard is open until CloseClipboard; each block is filled while locked, then owned by the
+        // clipboard, or freed here if the clipboard didn't take it.
         unsafe {
-            if OpenClipboard(null_mut()) == 0 {
-                return;
-            }
             EmptyClipboard();
-            let block = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * 2);
-            if !block.is_null() {
-                let p = GlobalLock(block).cast::<u16>();
-                if !p.is_null() {
-                    std::ptr::copy_nonoverlapping(utf16.as_ptr(), p, utf16.len());
-                    GlobalUnlock(block);
-                    SetClipboardData(u32::from(CF_UNICODETEXT), block);
-                }
-            }
-            if passing {
-                for (name, value) in
-                    [("ExcludeClipboardContentFromMonitorProcessing", 0u32), ("CanIncludeInClipboardHistory", 0)]
-                {
+            let placed =
+                place(u32::from(CF_UNICODETEXT), &wide(text).iter().flat_map(|u| u.to_ne_bytes()).collect::<Vec<u8>>());
+            if passing && placed {
+                for name in ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory"] {
                     let format = RegisterClipboardFormatW(wide(name).as_ptr());
-                    let block = GlobalAlloc(GMEM_MOVEABLE, 4);
-                    if format != 0 && !block.is_null() {
-                        let p = GlobalLock(block).cast::<u32>();
-                        if !p.is_null() {
-                            *p = value;
-                            GlobalUnlock(block);
-                            SetClipboardData(format, block);
-                        }
+                    if format != 0 {
+                        place(format, &0u32.to_ne_bytes());
                     }
                 }
             }
             CloseClipboard();
+            placed
+        }
+    }
+
+    /// Puts `bytes` on the open clipboard as `format`; returns whether the clipboard took them.
+    ///
+    /// # Safety
+    /// The clipboard must be open, by this thread.
+    unsafe fn place(format: u32, bytes: &[u8]) -> bool {
+        // SAFETY: the block is ours until SetClipboardData takes it; written while locked, within its size.
+        unsafe {
+            let block = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if block.is_null() {
+                return false;
+            }
+            let p = GlobalLock(block).cast::<u8>();
+            if p.is_null() {
+                GlobalFree(block);
+                return false;
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            GlobalUnlock(block);
+            if SetClipboardData(format, block).is_null() {
+                GlobalFree(block);
+                return false;
+            }
+            true
         }
     }
 

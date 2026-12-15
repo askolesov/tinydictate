@@ -15,7 +15,7 @@ pub const SAMPLE_RATE: u32 = 16_000;
 
 /// How long the microphone's input may be exact zeros before it counts as dead: a live microphone always has some
 /// noise, but a Bluetooth headset whose voice link dropped (AirPods do, seconds after a quick re-open) delivers pure
-/// zeros. Not for what the Mac plays: that is pure zeros whenever nothing plays.
+/// zeros. Not for what the computer plays: that is pure zeros whenever nothing plays.
 const DEAD_AFTER: usize = SAMPLE_RATE as usize / 2;
 /// The same for a microphone opened again: its link may take a while to come up, but if it never carries sound, it is
 /// dead too.
@@ -27,7 +27,8 @@ const LATE_BY: u64 = SAMPLE_RATE as u64 / 4;
 #[derive(Clone, Copy)]
 pub enum Source {
     Microphone,
-    /// Everything the Mac plays, through a Core Audio process tap (macOS 14.2+; asks for "system audio" access).
+    /// Everything the computer plays: on macOS through a Core Audio process tap (14.2+; asks for "system audio"
+    /// access), on Windows through WASAPI loopback.
     System,
 }
 
@@ -91,7 +92,7 @@ pub fn capture(
             let config = device.default_input_config().map_err(|e| e.to_string())?;
             (device, config)
         }
-        // An input stream on an output device is cpal's loopback: a process tap on everything the Mac plays.
+        // An input stream on an output device is cpal's loopback: a process tap on macOS, WASAPI loopback on Windows.
         Source::System => {
             let device = host.default_output_device().ok_or("no audio output")?;
             let config = device.default_output_config().map_err(|e| e.to_string())?;

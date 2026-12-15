@@ -1,6 +1,6 @@
 //! Where things are kept, in ~/.tinydictate: `dictations/` (each one's `<date time>.wav` and `.txt`, the last `KEEP`),
 //! `meetings/<date time>/` (`me.wav`, `them.wav`, `transcript.md`; never removed), `models/` (downloaded at the first
-//! start) and `settings.json`.
+//! start), `versions/` (kept to go back to), `update/` (an update on its way in) and `settings.json`.
 
 use std::fs;
 use std::io::{self, Write};
@@ -38,7 +38,7 @@ pub struct Meeting {
     pub transcript: PathBuf,
     /// The live transcript, kept when the final one has to leave a track out.
     pub live_transcript: PathBuf,
-    /// The microphone's track, then what the Mac played.
+    /// The microphone's track, then what the computer played.
     pub wavs: [PathBuf; 2],
 }
 
@@ -63,6 +63,16 @@ pub fn dictations() -> PathBuf {
 
 pub fn meetings() -> PathBuf {
     root().join("meetings")
+}
+
+/// The versions kept to go back to, one folder each.
+pub fn versions() -> PathBuf {
+    root().join("versions")
+}
+
+/// Where an update is downloaded and unpacked before it replaces the app.
+pub fn update_staging() -> PathBuf {
+    root().join("update")
 }
 
 pub fn models() -> PathBuf {
@@ -102,6 +112,32 @@ pub fn meetings_marked(lines: &[String]) -> Vec<Meeting> {
         .filter_map(|e| Some(Meeting::at(e.ok()?.path())))
         .filter(|m| fs::read_to_string(&m.transcript).is_ok_and(|t| t.lines().any(|l| lines.iter().any(|m| m == l))))
         .collect()
+}
+
+/// The command that downloads `url` to `to`. It gives up on a connection that stalls (under 1 KB/s for a minute)
+/// rather than waiting forever, and tries again on passing errors.
+pub fn download(url: &str, to: &Path) -> std::process::Command {
+    let mut curl = crate::platform::curl();
+    curl.args(["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--connect-timeout", "20"])
+        .args(["--speed-limit", "1024", "--speed-time", "60", "--output"])
+        .arg(to)
+        .arg(url);
+    curl
+}
+
+/// A file's SHA-256, in hex.
+pub fn sha256(path: &Path) -> io::Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut file = fs::File::open(path)?;
+    let mut buf = vec![0; 1 << 16];
+    loop {
+        match io::Read::read(&mut file, &mut buf)? {
+            0 => break,
+            n => hasher.update(&buf[..n]),
+        }
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Replaces a text file: written to a temporary file and flushed to disk first, so a crash leaves the old text or the

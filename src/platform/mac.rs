@@ -47,11 +47,18 @@ pub const IDLE_ICON: [u8; 4] = [0, 0, 0, 255];
 pub const MIC_SILENT_HINT: &str = "If tinydictate may not use it: System Settings → Privacy & Security → Microphone.";
 pub const SYSTEM_SILENT_HINT: &str = "If the others are speaking, allow tinydictate in System Settings → Privacy & \
                                       Security → Screen & System Audio Recording.";
-/// curl comes with the system, and uses its certificates and proxy settings.
-pub const CURL: &str = "/usr/bin/curl";
+/// curl, which comes with the system and uses its certificates and proxy settings.
+pub fn curl() -> Command {
+    Command::new("/usr/bin/curl")
+}
 
 pub fn set_idle_icon(tray: &tray_icon::TrayIcon, icon: tray_icon::Icon) {
     let _ = tray.set_icon_templated(Some(icon));
+}
+
+/// Whether no other copy of the app runs: always, as macOS opens an app only once.
+pub fn first_instance() -> bool {
+    true
 }
 
 /// A menu bar app: no Dock icon, no menu bar of its own.
@@ -301,8 +308,9 @@ pub mod paste {
         board.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString });
     }
 
-    /// Pastes `text` into the focused app; returns what the clipboard held, to be put back once the paste is done.
-    pub fn paste(text: &str) -> Before {
+    /// Pastes `text` into the focused app; returns what the clipboard held, to be put back once the paste is done
+    /// (always: the pasteboard is never held by another app).
+    pub fn paste(text: &str) -> Option<Before> {
         let board = NSPasteboard::generalPasteboard();
         let items = board
             .pasteboardItems()
@@ -317,7 +325,7 @@ pub mod paste {
         board.setData_forType(Some(&NSData::new()), &NSString::from_str(TRANSIENT_TYPE));
         let change = board.changeCount();
         press_command_v();
-        Before { items, change }
+        Some(Before { items, change })
     }
 
     /// Puts back what the clipboard held before a paste, unless someone copied something since.

@@ -10,10 +10,8 @@
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::platform::{self, app};
 use crate::{files, log};
@@ -101,7 +99,7 @@ pub fn newer(a: &str, b: &str) -> bool {
 
 /// Lists the releases on GitHub.
 pub fn fetch() -> Result<Vec<Release>, String> {
-    let out = Command::new(platform::CURL)
+    let out = platform::curl()
         .args(["--fail", "--silent", "--show-error", "--location", "--max-time", "30"])
         .args(["--header", "Accept: application/vnd.github+json", RELEASES])
         .output()
@@ -131,7 +129,7 @@ pub fn listed(all: &[Release], channel: Channel) -> Vec<String> {
 
 /// The earlier versions kept here to go back to, newest first; the running one isn't among them.
 pub fn kept() -> Vec<String> {
-    let Ok(entries) = fs::read_dir(versions()) else { return Vec::new() };
+    let Ok(entries) = fs::read_dir(files::versions()) else { return Vec::new() };
     let mut out: Vec<(Version, String)> = entries
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|tag| Some(tag.as_str()) != CURRENT && kept_app(tag).exists())
@@ -151,7 +149,7 @@ pub fn install(tag: &str, step: &impl Fn(String)) -> Result<PathBuf, String> {
         // Not a reason to stay: going back just won't offer it.
         log::line(&format!("keeping {current}: {e}"));
     }
-    let staging = files::root().join("update");
+    let staging = files::update_staging();
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
     let new = if kept_app(tag).exists() {
@@ -174,19 +172,15 @@ fn download(tag: &str, dir: &Path) -> Result<PathBuf, String> {
     let asset = dir.join(app::ASSET);
     let sums = dir.join("checksums.txt");
     for (name, to) in [(app::ASSET, &asset), ("checksums.txt", &sums)] {
-        let out = Command::new(platform::CURL)
-            .args(["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output"])
-            .arg(to)
-            .arg(format!("{DOWNLOADS}/{tag}/{name}"))
-            .output()
-            .map_err(|e| format!("curl: {e}"))?;
+        let out =
+            files::download(&format!("{DOWNLOADS}/{tag}/{name}"), to).output().map_err(|e| format!("curl: {e}"))?;
         if !out.status.success() {
             return Err(format!("downloading {name}: {}", String::from_utf8_lossy(&out.stderr).trim()));
         }
     }
     let sums = fs::read_to_string(&sums).map_err(|e| e.to_string())?;
     let expected = checksum_of(&sums, app::ASSET).ok_or("the release lists no checksum for the app")?;
-    if sha256(&asset)? != expected {
+    if files::sha256(&asset).map_err(|e| e.to_string())? != expected {
         return Err("the download isn't the released file".to_owned());
     }
     app::unpack(&asset, dir)
@@ -200,14 +194,9 @@ fn checksum_of(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-fn sha256(path: &Path) -> Result<String, String> {
-    let data = fs::read(path).map_err(|e| e.to_string())?;
-    Ok(Sha256::digest(&data).iter().map(|b| format!("{b:02x}")).collect())
-}
-
 /// Copies the running app to the kept versions.
 fn keep(tag: &str, running: &Path) -> Result<(), String> {
-    let dir = versions().join(tag);
+    let dir = files::versions().join(tag);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     app::copy(running, &dir.join(app::NAME))
@@ -215,8 +204,8 @@ fn keep(tag: &str, running: &Path) -> Result<(), String> {
 
 /// Removes the kept versions beyond the most recent `KEEP`, and the one now installed.
 fn prune(installed: &str) {
-    let _ = fs::remove_dir_all(versions().join(installed));
-    let Ok(entries) = fs::read_dir(versions()) else { return };
+    let _ = fs::remove_dir_all(files::versions().join(installed));
+    let Ok(entries) = fs::read_dir(files::versions()) else { return };
     let mut dirs: Vec<(std::time::SystemTime, PathBuf)> = entries
         .filter_map(|e| {
             let e = e.ok()?;
@@ -233,12 +222,8 @@ fn writable(app: &Path, e: &str) -> String {
     format!("can't replace {} ({e}): put tinydictate where you can write, or update it by hand", app.display())
 }
 
-fn versions() -> PathBuf {
-    files::root().join("versions")
-}
-
 fn kept_app(tag: &str) -> PathBuf {
-    versions().join(tag).join(app::NAME)
+    files::versions().join(tag).join(app::NAME)
 }
 
 #[cfg(test)]

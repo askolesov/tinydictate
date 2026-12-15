@@ -1,10 +1,10 @@
 //! tinydictate: dictation and meeting recording in the menu bar (macOS) or the tray (Windows), recognized on the
 //! computer itself.
 //!
-//! - A dictation (⌘⇧D, or ⌘⇧S as the settings say; Ctrl+Alt+ on Windows; Esc drops it, Return also sends) records
-//!   the microphone; its text is pasted where the cursor is.
-//! - A meeting (⌘⇧M; Ctrl+Alt+M) records the microphone ("Me") and what the computer plays ("Them") as two tracks; at
-//!   the end both are recognized again with full context and merged into one transcript in
+//! - A dictation (its shortcut, ⌘⇧D or Ctrl+Alt+D unless Settings → Shortcuts says otherwise; Esc drops it, Return
+//!   also sends) records the microphone; its text is pasted where the cursor is.
+//! - A meeting (⌘⇧M or Ctrl+Alt+M likewise) records the microphone ("Me") and what the computer plays ("Them") as
+//!   two tracks; at the end both are recognized again with full context and merged into one transcript in
 //!   `~/.tinydictate/meetings/<date time>/`.
 
 // A tray app on Windows: no console window.
@@ -67,7 +67,7 @@ const RECENT_MEETINGS: usize = 5;
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A microphone that has given no sound this long after the start is probably not allowed: the panel says so.
 const MIC_SILENT_FOR: Duration = Duration::from_secs(5);
-/// A meeting in which I have spoken but nothing played on the Mac for this long probably can't tap the Mac's sound.
+/// A meeting in which I have spoken but nothing was heard from the computer for this long probably can't record it.
 const THEM_SILENT_FOR: Duration = Duration::from_secs(2 * 60);
 /// How many past dictations the menu offers to copy.
 const RECENT: usize = 10;
@@ -191,7 +191,7 @@ struct Session {
     last_speech: Instant,
     /// Not to ask "has the meeting ended?" before this.
     ask_after: Instant,
-    /// The panel has said that nothing is heard from what the Mac plays.
+    /// The panel has said that nothing is heard from what the computer plays.
     warned_them_silent: bool,
 }
 
@@ -228,6 +228,8 @@ struct App {
     update_status: String,
     /// A check or an install runs.
     update_busy: bool,
+    /// An install runs: the app restarts when it is done, so no recording may start meanwhile.
+    installing: bool,
     /// The newest release the panel has announced, not to announce it again.
     announced: Option<String>,
     /// How many meetings are being transcribed again, and how far the latest has got.
@@ -253,6 +255,11 @@ struct App {
 
 fn main() {
     std::panic::set_hook(Box::new(|info| log::line(&format!("panic: {info}"))));
+    // A second copy would find the hotkeys taken and redo the same meetings' final pass alongside the first.
+    if !platform::first_instance() {
+        log::line("already running");
+        return;
+    }
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     platform::prepare(&mut event_loop);
     platform::app::clean_up();
@@ -309,6 +316,7 @@ impl App {
             releases: Vec::new(),
             update_status: String::new(),
             update_busy: false,
+            installing: false,
             announced: None,
             transcribing: 0,
             transcribed_percent: 0,
@@ -351,7 +359,7 @@ impl App {
                     std::thread::sleep(TICK_EVERY);
                 }
             })
-            .expect("start the access check");
+            .expect("start the tick");
         app
     }
 
@@ -372,7 +380,7 @@ impl App {
                 self.recover_meetings();
                 self.welcome();
             }
-            Model::Failed(e) => self.notify(&format!("The model {}. Settings → Model tries again.", fail_text(e))),
+            Model::Failed(_) => self.notify(&format!("{}. Settings → Model tries again.", self.model.status())),
             Model::Downloading(_) | Model::Loading => {}
         }
     }
@@ -448,6 +456,7 @@ impl App {
             return;
         }
         self.update_busy = true;
+        self.installing = true;
         self.show_updates();
         let proxy = self.proxy.clone();
         let spawned = std::thread::Builder::new().name("update".into()).spawn(move || {
@@ -506,13 +515,13 @@ impl App {
                         self.show_live();
                     }
                 }
-                Some(Action::AskToStop(on)) => {
-                    self.settings.ask_to_stop_when_quiet = on;
+                Some(Action::AskToStop) => {
+                    self.settings.ask_to_stop_when_quiet = !self.settings.ask_to_stop_when_quiet;
                     self.save_settings();
-                    self.tray.set_ask_to_stop(on);
+                    self.tray.set_ask_to_stop(self.settings.ask_to_stop_when_quiet);
                 }
-                Some(Action::OpenAtLogin(on)) => {
-                    if let Err(e) = platform::set_open_at_login(on) {
+                Some(Action::OpenAtLogin) => {
+                    if let Err(e) = platform::set_open_at_login(!platform::opens_at_login()) {
                         log::line(&format!("open at login: {e}"));
                         self.notify(&format!("Can't change Open at login: {e}"));
                     }
@@ -529,8 +538,8 @@ impl App {
                 }
                 Some(Action::RequestAccess) => paste::ask_again(),
                 Some(Action::CheckUpdates) => self.check_updates(),
-                Some(Action::AutoUpdates(on)) => {
-                    self.settings.check_updates = on;
+                Some(Action::AutoUpdates) => {
+                    self.settings.check_updates = !self.settings.check_updates;
                     self.save_settings();
                     self.show_updates();
                 }
@@ -649,6 +658,7 @@ impl App {
                 Err(e) => {
                     log::line(&format!("installing {tag}: {e}"));
                     self.update_busy = false;
+                    self.installing = false;
                     self.update_status = format!("Installing {tag} failed: {e}");
                     self.show_updates();
                     self.notify(&self.update_status.clone());
@@ -693,12 +703,17 @@ impl App {
     }
 
     fn start(&mut self, kind: Kind) {
+        if self.installing {
+            return self.notify("An update is being installed: tinydictate restarts in a moment.");
+        }
         let models = match &self.model {
             Model::Ready(m) => m.clone(),
-            Model::Downloading(p) => return self.notify(&format!("The model isn't downloaded yet: {p}%.")),
-            Model::Loading => return self.notify("The model is loading, a few seconds…"),
-            Model::Failed(e) => {
-                let msg = format!("The model {}. Settings → Model tries again.", fail_text(e));
+            Model::Downloading(_) | Model::Loading => {
+                let msg = format!("{}: recording can start once it is ready.", self.model.status());
+                return self.notify(&msg);
+            }
+            Model::Failed(_) => {
+                let msg = format!("{}. Settings → Model tries again.", self.model.status());
                 return self.notify(&msg);
             }
         };
@@ -773,8 +788,8 @@ impl App {
         {
             log::line(&format!("saving the transcript: {e}"));
         }
-        // What the Mac plays opens first: opening the microphone of a Bluetooth headset switches it to its call mode,
-        // and while its output settles into it, the output can't be tapped.
+        // What the computer plays opens first: opening the microphone of a Bluetooth headset switches it to its call
+        // mode, and while its output settles into it, the output can't be tapped.
         for i in (0..count).rev() {
             if let Err(e) = self.open(i) {
                 log::line(&format!("track {i}: {e}"));
@@ -1020,8 +1035,8 @@ impl App {
         let running = |s: &Session| s.number == number && !s.stopping;
         let Some(session) = self.session.as_ref().filter(|s| running(s)) else { return };
         let quiet = session.last_speech.elapsed();
-        // A tap that isn't allowed gives silence, not an error: if I have spoken and the Mac has played nothing, the
-        // panel says so.
+        // A tap that isn't allowed gives silence, not an error: if I have spoken and the computer has played nothing,
+        // the panel says so.
         let them_silent = session.kind == Kind::Meeting
             && !session.warned_them_silent
             && session.started.elapsed() >= THEM_SILENT_FOR
@@ -1080,11 +1095,15 @@ impl App {
             paste::copy(text);
             self.notify(
                 "No Accessibility access: the text is on the clipboard, paste it with ⌘V. \
-                 To allow pasting: Settings → Accessibility → Request.",
+                 To allow pasting: Settings → Accessibility → Request…",
             );
             return false;
         }
-        self.clipboard = Some(paste::paste(text));
+        let Some(before) = paste::paste(text) else {
+            self.notify("Couldn't paste: another app held the clipboard. The text is in Recent dictations.");
+            return false;
+        };
+        self.clipboard = Some(before);
         self.after(RESTORE_AFTER, UserEvent::RestoreClipboard);
         true
     }
@@ -1182,8 +1201,7 @@ impl App {
             format!("Transcribing the meeting · {}%", self.transcribed_percent)
         } else {
             match &self.model {
-                Model::Downloading(p) => format!("Downloading the model · {p}%"),
-                Model::Loading => "Loading the model…".to_owned(),
+                Model::Downloading(_) | Model::Loading => self.model.status(),
                 Model::Failed(_) => "The model failed — Settings → Model".to_owned(),
                 Model::Ready(_) if platform::PASTE_PERMISSION && !self.paste_allowed => {
                     "Paste not allowed — Settings → Accessibility".to_owned()
@@ -1214,11 +1232,6 @@ impl App {
             log::line(&format!("timer: {e}"));
         }
     }
-}
-
-/// "didn't download: …" or "didn't load: …", for a model that failed with `e`.
-fn fail_text(e: &str) -> String {
-    if e.starts_with("downloading") { format!("didn't download ({e})") } else { format!("didn't load ({e})") }
 }
 
 /// The guide: the README's How to use, as of the version running (a development build: the latest).

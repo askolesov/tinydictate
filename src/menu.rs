@@ -46,18 +46,18 @@ pub enum Action {
     /// A kind of recording's hotkey: the `i`th of its options.
     Shortcut(Kind, usize),
     Panel(Panel),
-    /// "Ask to stop when a meeting goes quiet" switched on or off.
-    AskToStop(bool),
-    /// "Open at login" switched on or off.
-    OpenAtLogin(bool),
+    /// Switch "Ask to stop when a meeting goes quiet".
+    AskToStop,
+    /// Switch "Open at login".
+    OpenAtLogin,
     /// Ask for Accessibility access again.
     RequestAccess,
     /// Try again to download and load the model.
     RetryModel,
     /// Look for updates now.
     CheckUpdates,
-    /// "Check automatically" switched on or off.
-    AutoUpdates(bool),
+    /// Switch "Check automatically every day".
+    AutoUpdates,
     Channel(Channel),
     /// Install this version, newer or older.
     Install(String),
@@ -152,6 +152,8 @@ impl Tray {
         let ask_item =
             CheckMenuItem::new("Ask to stop when a meeting goes quiet", true, settings.ask_to_stop_when_quiet, None);
         let login_item = CheckMenuItem::new("Open at login", true, platform::opens_at_login(), None);
+        act(&ask_item, Action::AskToStop);
+        act(&login_item, Action::OpenAtLogin);
         let access_item = MenuItem::new("Accessibility", false, None);
         let model_item = MenuItem::new("Model", false, None);
         act(&access_item, Action::RequestAccess);
@@ -243,15 +245,9 @@ impl Tray {
         tray
     }
 
-    /// What a click on the menu item `id` asks for. A check item flips itself when clicked: the settings' own
-    /// switches report their new value.
+    /// What a click on the menu item `id` asks for. (A check item flips its own mark when clicked; the app sets every
+    /// mark back to what it holds.)
     pub fn action(&self, id: &MenuId) -> Option<Action> {
-        if id == self.ask_item.id() {
-            return Some(Action::AskToStop(self.ask_item.is_checked()));
-        }
-        if id == self.login_item.id() {
-            return Some(Action::OpenAtLogin(self.login_item.is_checked()));
-        }
         self.actions.iter().chain(&self.rebuilt).find(|(item, _)| item == id).map(|(_, action)| action.clone())
     }
 
@@ -396,11 +392,7 @@ impl Tray {
     /// Shows where the model stands: the item in Settings, whether recording can start, and the icon.
     pub fn set_model(&mut self, model: &Model) {
         let failed = matches!(model, Model::Failed(_));
-        self.model_item.set_text(if failed {
-            "Model: failed — Try again".to_owned()
-        } else {
-            format!("Model: {}", model.status())
-        });
+        self.model_item.set_text(if failed { "The model failed — Try again".to_owned() } else { model.status() });
         self.model_item.set_enabled(failed);
         self.model_ready = matches!(model, Model::Ready(_));
         self.preparing = matches!(model, Model::Downloading(_) | Model::Loading);
@@ -450,7 +442,7 @@ impl Tray {
         }
         items.push((Box::new(MenuItem::new("Check for updates now", !view.busy, None)), Some(Action::CheckUpdates)));
         let auto = CheckMenuItem::new("Check automatically every day", true, view.auto, None);
-        items.push((Box::new(auto), Some(Action::AutoUpdates(!view.auto))));
+        items.push((Box::new(auto), Some(Action::AutoUpdates)));
         let channels = Submenu::new(format!("Channel: {}", view.channel.title()), true);
         let mut nested = Vec::new();
         for c in Channel::ALL {

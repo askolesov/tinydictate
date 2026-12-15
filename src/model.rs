@@ -6,16 +6,14 @@
 use std::fs;
 use std::io;
 use std::path::Path;
-use std::process::Command;
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
-use sha2::{Digest, Sha256};
 use tinyasr::Models;
 
-use crate::{files, log, platform, recognizer};
+use crate::{files, log, recognizer};
 
 /// The tinyasr commit the engine is built from (`scripts/fetch-engine.sh`): the models must be the ones it comes with.
 const REV: &str = "25cfa0b2a486b4f72b5fd59fdd8c86367a8870b6";
@@ -59,13 +57,14 @@ pub enum Model {
 }
 
 impl Model {
-    /// What the menu and the panel say about it.
+    /// How it stands, in the words the status line, the menu and the panel all use. A failure's text names its step:
+    /// every download error starts with "downloading", a load error with the file.
     pub fn status(&self) -> String {
         match self {
-            Model::Downloading(p) => format!("downloading… {p}%"),
-            Model::Loading => "loading…".to_owned(),
-            Model::Ready(_) => "ready".to_owned(),
-            Model::Failed(e) => format!("failed: {e}"),
+            Model::Downloading(p) => format!("Downloading the model · {p}%"),
+            Model::Loading => "Loading the model…".to_owned(),
+            Model::Ready(_) => "Model ready".to_owned(),
+            Model::Failed(e) => format!("The model failed ({e})"),
         }
     }
 }
@@ -97,7 +96,7 @@ fn download(dir: &Path, report: &impl Fn(Model)) -> Result<(), String> {
     if missing.is_empty() {
         return Ok(());
     }
-    fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    fs::create_dir_all(dir).map_err(|e| format!("downloading: {}: {e}", dir.display()))?;
     let total: u64 = missing.iter().map(|f| f.gz_size).sum();
     let mut done = 0;
     let mut shown = None;
@@ -105,14 +104,9 @@ fn download(dir: &Path, report: &impl Fn(Model)) -> Result<(), String> {
         log::line(&format!("downloading {}", file.name));
         let gz = dir.join(format!("{}.gz.part", file.name));
         let url = format!("https://raw.githubusercontent.com/dkaraush/tinyasr/{REV}/models/{}.gz", file.name);
-        let mut curl = Command::new(platform::CURL)
-            .args(["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output"])
-            .arg(&gz)
-            .arg(&url)
-            .spawn()
-            .map_err(|e| format!("curl: {e}"))?;
+        let mut curl = files::download(&url, &gz).spawn().map_err(|e| format!("downloading: curl: {e}"))?;
         let status = loop {
-            if let Some(status) = curl.try_wait().map_err(|e| format!("curl: {e}"))? {
+            if let Some(status) = curl.try_wait().map_err(|e| format!("downloading: curl: {e}"))? {
                 break status;
             }
             let got = fs::metadata(&gz).map_or(0, |m| m.len()).min(file.gz_size);
@@ -133,7 +127,7 @@ fn download(dir: &Path, report: &impl Fn(Model)) -> Result<(), String> {
 
 /// Checks the downloaded `gz` against `file`'s SHA-256 and unpacks it to `to`.
 fn unpack(gz: &Path, to: &Path, file: &File) -> Result<(), String> {
-    if sha256(gz).map_err(|e| e.to_string())? != file.gz_sha256 {
+    if files::sha256(gz).map_err(|e| e.to_string())? != file.gz_sha256 {
         return Err("the download isn't the expected file".to_owned());
     }
     let tmp = to.with_extension("tmp");
@@ -149,21 +143,10 @@ fn unpack(gz: &Path, to: &Path, file: &File) -> Result<(), String> {
     unpacked.map_err(|e| format!("unpacking: {e}"))
 }
 
-fn sha256(path: &Path) -> io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut file = fs::File::open(path)?;
-    let mut buf = vec![0; 1 << 16];
-    loop {
-        match io::Read::read(&mut file, &mut buf)? {
-            0 => break,
-            n => hasher.update(&buf[..n]),
-        }
-    }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
-}
-
 #[cfg(test)]
 mod tests {
+    use std::process::Command;
+
     use super::*;
 
     /// The pinned commit, sizes and hashes are those of the engine `scripts/fetch-engine.sh` fetched: a new commit
@@ -175,7 +158,7 @@ mod tests {
         for file in &FILES {
             let gz = Path::new("vendor/tinyasr/models").join(format!("{}.gz", file.name));
             assert_eq!(fs::metadata(&gz).unwrap().len(), file.gz_size, "{}", file.name);
-            assert_eq!(sha256(&gz).unwrap(), file.gz_sha256, "{}", file.name);
+            assert_eq!(files::sha256(&gz).unwrap(), file.gz_sha256, "{}", file.name);
         }
     }
 

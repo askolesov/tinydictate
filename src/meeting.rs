@@ -10,7 +10,7 @@ use tinyasr::{Models, Word};
 
 use crate::audio::SAMPLE_RATE;
 use crate::files::{self, Meeting};
-use crate::recognizer::{self, LANGUAGES};
+use crate::recognizer::{self, AUTO, LANGUAGES};
 use crate::{log, transcript, wav};
 
 /// The speakers of a meeting's tracks, in the order of `Meeting::wavs`.
@@ -54,7 +54,7 @@ impl Header {
             .unwrap_or_default();
         let langs = field("Languages")
             .and_then(|l| LANGUAGES.iter().find(|(_, codes)| codes.join(", ") == l).map(|(_, codes)| *codes))
-            .unwrap_or(LANGUAGES[0].1);
+            .unwrap_or(LANGUAGES[AUTO].1);
         let name = files.dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Header { name, duration, langs }
     }

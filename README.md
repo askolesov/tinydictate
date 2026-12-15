@@ -85,7 +85,7 @@ default is used meanwhile. A change applies from the next recording.
   fails, the live transcript stays (its header says so) and the pass isn't tried again; if one track can't be read,
   the final transcript leaves it out and the live one is kept as `transcript-live.md`.
 - While a meeting is transcribed again the menu bar icon turns amber and the status line shows how far it got.
-- If I have spoken for 2 minutes and nothing was heard from what the computer plays, the panel says so.
+- If you have spoken for 2 minutes and nothing was heard from what the computer plays, the panel says so.
 - If no word is recognized on either track for 5 minutes, the app asks whether the meeting has
   ended; "Keep recording" silences the question for 10 minutes. **Settings → Ask to stop when a meeting goes
   quiet** turns the question off, also mid-meeting.
@@ -99,7 +99,7 @@ sound for 5 seconds, it says to check the Microphone permission. **Settings → 
 - **Off**: no live text; the red menu bar icon and the status line show that recording runs. Warnings ("Not saved to
   disk", a lost track) are shown either way.
 
-Model: `en-ru-uk` (63M parameters, ~40 MB).
+Model: `en-ru-uk` (63M parameters; a 36 MB download, 41 MB on disk).
 
 **The model** isn't in the app: the first start downloads it (36 MB) into `~/.tinydictate/models/`, from tinyasr's
 repository at the commit the engine is built from, each file checked against its SHA-256. While it downloads and
@@ -113,8 +113,7 @@ From the [latest release](https://github.com/askolesov/tinydictate/releases/late
   first time, right-click → Open (it is signed ad hoc, not by a known developer).
 - **Windows** (x64): `tinydictate-windows-x64.exe`, the whole app; put it where it can stay (it replaces itself on
   updates, so somewhere you can write, like `%LOCALAPPDATA%\Programs`) and run it. It is unsigned: SmartScreen asks
-  once, More info → Run anyway. It sits in the tray; to start it with Windows, put a shortcut to it in
-  `shell:startup`.
+  once, More info → Run anyway. It sits in the tray; to start it with Windows, Settings → Open at login.
 
 It updates itself, as claude-mux does. **Updates** in the menu:
 - the version running, and **Check for updates now**; **Check automatically every day** (on by default) looks at
@@ -173,7 +172,7 @@ their own runners and publishes them (`.github/workflows/release.yml`).
 
 ## Permissions
 
-On Windows none: the microphone is under Settings → Privacy & security → Microphone (on by default for desktop apps),
+On Windows none: the microphone is under Windows Settings → Privacy & security → Microphone (on by default for desktop apps),
 what the computer plays is recorded from the default output device without asking, and pasting needs nothing.
 
 On macOS:
@@ -196,7 +195,7 @@ Settings looks allowed but isn't, and switching it off and on doesn't help; only
 | `src/menu.rs` | the menu bar icon and menu |
 | `src/settings.rs` | the settings chosen in the menu, kept in `settings.json` |
 | `src/meeting.rs` | a meeting's transcript file and its full-context pass |
-| `src/audio.rs` | the microphone or what the Mac plays (cpal), down to 16 kHz mono, kept in time |
+| `src/audio.rs` | the microphone or what the computer plays (cpal), down to 16 kHz mono, kept in time; the microphones to choose from |
 | `src/shortcuts.rs` | the hotkeys to choose from (the platforms' lists), kept in the settings by id |
 | `src/model.rs` | the model's download at the first start, and its load |
 | `src/update.rs` | updates: the releases on GitHub, channels, installing a newer or an older version |
@@ -205,7 +204,7 @@ Settings looks allowed but isn't, and switching it off and on doesn't help; only
 | `src/transcript.rs` | a track's words; two tracks merged into a meeting transcript |
 | `src/files.rs` | where dictations, meetings and the settings are kept |
 | `src/overlay.rs` | the panel with the text: what it shows, and its full and compact looks |
-| `src/platform/mac.rs`, `windows.rs` | what differs between the systems, the same calls in each: the panel window and the yes/no dialog; the paste (clipboard, ⌘V or Ctrl+V, the old clipboard back unless something was copied since; Accessibility on macOS); the hotkeys' modifiers; where the home folder and the log are; replacing the running app on an update |
+| `src/platform/mac.rs`, `windows.rs` | what differs between the systems, the same calls in each (listed in `src/platform/mod.rs`): the panel window and the yes/no dialog; the paste (clipboard, ⌘V or Ctrl+V, the old clipboard back unless something was copied since; Accessibility on macOS); the shortcuts; open at login; replacing the running app on an update |
 | `src/log.rs` | the log file and local time |
 
 ## License
