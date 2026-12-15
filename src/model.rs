@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 use sha2::{Digest, Sha256};
 use tinyasr::Models;
 
-use crate::{files, log, recognizer};
+use crate::{files, log, platform, recognizer};
 
 /// The tinyasr commit the engine is built from (`scripts/fetch-engine.sh`): the models must be the ones it comes with.
 const REV: &str = "25cfa0b2a486b4f72b5fd59fdd8c86367a8870b6";
@@ -105,8 +105,7 @@ fn download(dir: &Path, report: &impl Fn(Model)) -> Result<(), String> {
         log::line(&format!("downloading {}", file.name));
         let gz = dir.join(format!("{}.gz.part", file.name));
         let url = format!("https://raw.githubusercontent.com/dkaraush/tinyasr/{REV}/models/{}.gz", file.name);
-        // curl comes with macOS and uses its certificates and proxy settings.
-        let mut curl = Command::new("/usr/bin/curl")
+        let mut curl = Command::new(platform::CURL)
             .args(["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output"])
             .arg(&gz)
             .arg(&url)

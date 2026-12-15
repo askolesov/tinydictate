@@ -15,13 +15,13 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::platform::{self, app};
 use crate::{files, log};
 
 /// The running version, `v1.2.3` or `v1.2.3-rc.N`: set by the release build; none in a development build.
 pub const CURRENT: Option<&str> = option_env!("TINYDICTATE_RELEASE");
 const RELEASES: &str = "https://api.github.com/repos/askolesov/tinydictate/releases?per_page=50";
 const DOWNLOADS: &str = "https://github.com/askolesov/tinydictate/releases/download";
-const ASSET: &str = "tinydictate-mac.zip";
 /// How many earlier versions are kept to go back to.
 const KEEP: usize = 2;
 
@@ -101,7 +101,7 @@ pub fn newer(a: &str, b: &str) -> bool {
 
 /// Lists the releases on GitHub.
 pub fn fetch() -> Result<Vec<Release>, String> {
-    let out = Command::new("/usr/bin/curl")
+    let out = Command::new(platform::CURL)
         .args(["--fail", "--silent", "--show-error", "--location", "--max-time", "30"])
         .args(["--header", "Accept: application/vnd.github+json", RELEASES])
         .output()
@@ -134,7 +134,7 @@ pub fn kept() -> Vec<String> {
     let Ok(entries) = fs::read_dir(versions()) else { return Vec::new() };
     let mut out: Vec<(Version, String)> = entries
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|tag| Some(tag.as_str()) != CURRENT && kept_app(tag).is_dir())
+        .filter(|tag| Some(tag.as_str()) != CURRENT && kept_app(tag).exists())
         .filter_map(|tag| Some((Version::parse(&tag)?, tag)))
         .collect();
     out.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -145,44 +145,36 @@ pub fn kept() -> Vec<String> {
 /// goes; returns the app to start. The running version is kept first, and only the most recent `KEEP` stay.
 pub fn install(tag: &str, step: &impl Fn(String)) -> Result<PathBuf, String> {
     let current = CURRENT.ok_or("this is a development build, which doesn't update")?;
-    let bundle = running_bundle()?;
+    let running = app::running()?;
     step(format!("Keeping {current}…"));
-    if let Err(e) = keep(current, &bundle) {
+    if let Err(e) = keep(current, &running) {
         // Not a reason to stay: going back just won't offer it.
         log::line(&format!("keeping {current}: {e}"));
     }
     let staging = files::root().join("update");
     let _ = fs::remove_dir_all(&staging);
     fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
-    let app = if kept_app(tag).is_dir() {
+    let new = if kept_app(tag).exists() {
         kept_app(tag)
     } else {
         step(format!("Downloading {tag}…"));
         download(tag, &staging)?
     };
     step(format!("Installing {tag}…"));
-    let replaced = replace(&app, &bundle);
+    let replaced = app::replace(&new, &running).map_err(|e| writable(&running, &e));
     let _ = fs::remove_dir_all(&staging);
     replaced?;
     prune(tag);
     log::line(&format!("installed {tag} in place of {current}"));
-    Ok(bundle)
-}
-
-/// Starts `bundle` once this process has exited.
-pub fn relaunch(bundle: &Path) {
-    let script = format!("while kill -0 {} 2>/dev/null; do sleep 0.2; done; open \"$0\"", std::process::id());
-    if let Err(e) = Command::new("/bin/sh").args(["-c", &script]).arg(bundle).spawn() {
-        log::line(&format!("relaunch: {e}"));
-    }
+    Ok(running)
 }
 
 /// Downloads `tag`'s app into `dir`, checked against the release's checksums, and unpacks it; returns the app.
 fn download(tag: &str, dir: &Path) -> Result<PathBuf, String> {
-    let zip = dir.join(ASSET);
+    let asset = dir.join(app::ASSET);
     let sums = dir.join("checksums.txt");
-    for (name, to) in [(ASSET, &zip), ("checksums.txt", &sums)] {
-        let out = Command::new("/usr/bin/curl")
+    for (name, to) in [(app::ASSET, &asset), ("checksums.txt", &sums)] {
+        let out = Command::new(platform::CURL)
             .args(["--fail", "--silent", "--show-error", "--location", "--retry", "3", "--output"])
             .arg(to)
             .arg(format!("{DOWNLOADS}/{tag}/{name}"))
@@ -193,12 +185,11 @@ fn download(tag: &str, dir: &Path) -> Result<PathBuf, String> {
         }
     }
     let sums = fs::read_to_string(&sums).map_err(|e| e.to_string())?;
-    let expected = checksum_of(&sums, ASSET).ok_or("the release lists no checksum for the app")?;
-    if sha256(&zip)? != expected {
+    let expected = checksum_of(&sums, app::ASSET).ok_or("the release lists no checksum for the app")?;
+    if sha256(&asset)? != expected {
         return Err("the download isn't the released file".to_owned());
     }
-    ditto(&["-x", "-k"], &zip, dir)?;
-    Ok(dir.join("tinydictate.app"))
+    app::unpack(&asset, dir)
 }
 
 /// The SHA-256 that `sums` (as `sha256sum` writes them) gives for `name`.
@@ -215,11 +206,11 @@ fn sha256(path: &Path) -> Result<String, String> {
 }
 
 /// Copies the running app to the kept versions.
-fn keep(tag: &str, bundle: &Path) -> Result<(), String> {
+fn keep(tag: &str, running: &Path) -> Result<(), String> {
     let dir = versions().join(tag);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    ditto(&[], bundle, &dir.join("tinydictate.app"))
+    app::copy(running, &dir.join(app::NAME))
 }
 
 /// Removes the kept versions beyond the most recent `KEEP`, and the one now installed.
@@ -238,45 +229,8 @@ fn prune(installed: &str) {
     }
 }
 
-/// Swaps the app `bundle` for `app`; the running app goes on from the old one, gone once it exits.
-fn replace(app: &Path, bundle: &Path) -> Result<(), String> {
-    let staged = bundle.with_extension("app.new");
-    let old = bundle.with_extension("app.old");
-    let _ = fs::remove_dir_all(&staged);
-    let _ = fs::remove_dir_all(&old);
-    ditto(&[], app, &staged).map_err(|e| writable(bundle, &e))?;
-    if let Err(e) = fs::rename(bundle, &old) {
-        let _ = fs::remove_dir_all(&staged);
-        return Err(writable(bundle, &e.to_string()));
-    }
-    if let Err(e) = fs::rename(&staged, bundle) {
-        let _ = fs::rename(&old, bundle);
-        return Err(writable(bundle, &e.to_string()));
-    }
-    let _ = fs::remove_dir_all(old);
-    Ok(())
-}
-
-fn writable(bundle: &Path, e: &str) -> String {
-    format!("can't replace {} ({e}): put tinydictate where you can write, or update it by hand", bundle.display())
-}
-
-fn ditto(flags: &[&str], from: &Path, to: &Path) -> Result<(), String> {
-    let out = Command::new("/usr/bin/ditto").args(flags).arg(from).arg(to).output().map_err(|e| e.to_string())?;
-    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()) }
-}
-
-/// The app the running program is in.
-fn running_bundle() -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().and_then(fs::canonicalize).map_err(|e| e.to_string())?;
-    let path = exe.to_string_lossy();
-    if path.contains("/AppTranslocation/") {
-        return Err("tinydictate runs from the read-only copy macOS makes of a downloaded app: move it to \
-                    Applications, open it from there and try again"
-            .to_owned());
-    }
-    let end = path.find(".app/Contents/MacOS/").ok_or("tinydictate isn't running from an app")?;
-    Ok(PathBuf::from(&path[..end + ".app".len()]))
+fn writable(app: &Path, e: &str) -> String {
+    format!("can't replace {} ({e}): put tinydictate where you can write, or update it by hand", app.display())
 }
 
 fn versions() -> PathBuf {
@@ -284,7 +238,7 @@ fn versions() -> PathBuf {
 }
 
 fn kept_app(tag: &str) -> PathBuf {
-    versions().join(tag).join("tinydictate.app")
+    versions().join(tag).join(app::NAME)
 }
 
 #[cfg(test)]
@@ -323,7 +277,7 @@ mod tests {
     #[test]
     fn checksums_are_read_as_sha256sum_writes_them() {
         let sums = "abc123  tinydictate-mac.zip\ndef456 *other.zip\n";
-        assert_eq!(checksum_of(sums, ASSET).as_deref(), Some("abc123"));
+        assert_eq!(checksum_of(sums, "tinydictate-mac.zip").as_deref(), Some("abc123"));
         assert_eq!(checksum_of(sums, "other.zip").as_deref(), Some("def456"));
         assert_eq!(checksum_of(sums, "missing"), None);
     }

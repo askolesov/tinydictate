@@ -1,0 +1,519 @@
+//! Windows: a layered Win32 window for the panel, a message box, the clipboard and SendInput, and the app as one
+//! portable `.exe`.
+
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::{null, null_mut};
+
+use global_hotkey::hotkey::Modifiers;
+use tao::event_loop::EventLoop;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CALCRECT, DT_EDITCONTROL, DT_NOPREFIX,
+    DT_SINGLELINE, DT_WORDBREAK, DeleteObject, DrawTextW, EndPaint, FillRect, GetDC, GetTextExtentPoint32W, HDC, HFONT,
+    InvalidateRect, PAINTSTRUCT, ReleaseDC, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    UpdateWindow,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+use windows_sys::Win32::UI::HiDpi::GetDpiForSystem;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, HTTRANSPARENT, HWND_TOPMOST, IDOK, LWA_ALPHA, MA_NOACTIVATE, MB_ICONQUESTION,
+    MB_OKCANCEL, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW, RegisterClassW, SPI_GETWORKAREA, SW_HIDE, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_MOUSEACTIVATE,
+    WM_NCHITTEST, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+use crate::log::LocalTime;
+use crate::overlay::{BOTTOM, Look};
+
+/// The hotkeys' modifiers, Ctrl+Alt (Ctrl+Shift+M is Teams' mute, and Windows keeps most Win+ keys), and how the menu
+/// writes them.
+pub const MODIFIERS: Modifiers = Modifiers::CONTROL.union(Modifiers::ALT);
+pub const MODIFIERS_TITLE: &str = "Ctrl+Alt+";
+/// Pasting needs no permission on Windows.
+pub const PASTE_PERMISSION: bool = false;
+/// The idle tray icon's color: grey, seen on a light taskbar and on a dark one.
+pub const IDLE_ICON: [u8; 4] = [128, 128, 128, 255];
+/// What the panel says when the microphone gives no sound, or what the computer plays gives none in a meeting
+/// (Windows asks no permission for that: the meeting probably plays elsewhere).
+pub const MIC_SILENT_HINT: &str = "If tinydictate may not use it: Settings → Privacy & security → Microphone.";
+pub const SYSTEM_SILENT_HINT: &str =
+    "If the others are speaking, the meeting may be playing on another device than the default one.";
+/// curl comes with Windows 10 and later, in System32.
+pub const CURL: &str = "curl.exe";
+/// Starts a program without a console window.
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+pub fn set_idle_icon(tray: &tray_icon::TrayIcon, icon: tray_icon::Icon) {
+    let _ = tray.set_icon(Some(icon));
+}
+
+/// Nothing to prepare: a tray app is what tao makes without a window.
+pub fn prepare<T>(_event_loop: &mut EventLoop<T>) {}
+
+/// The person's home folder.
+pub fn home() -> PathBuf {
+    std::env::var_os("USERPROFILE").map(PathBuf::from).expect("USERPROFILE is set")
+}
+
+pub fn log_path() -> PathBuf {
+    home().join(".tinydictate").join("tinydictate.log")
+}
+
+pub fn local_time() -> LocalTime {
+    // SAFETY: GetLocalTime only fills in the struct it is given.
+    let t = unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    };
+    LocalTime {
+        year: i32::from(t.wYear),
+        month: u32::from(t.wMonth),
+        day: u32::from(t.wDay),
+        hour: u32::from(t.wHour),
+        minute: u32::from(t.wMinute),
+        second: u32::from(t.wSecond),
+        ms: u32::from(t.wMilliseconds),
+    }
+}
+
+/// The cores to recognize on: the physical ones, about half the logical ones the system reports.
+pub fn performance_cores() -> usize {
+    std::thread::available_parallelism().map_or(4, |n| (n.get() / 2).clamp(1, 8))
+}
+
+pub fn open_folder(dir: &Path) {
+    let _ = Command::new("explorer").arg(dir).status();
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+/// What the panel paints, kept where its window procedure finds it.
+struct Painted {
+    text: Vec<u16>,
+    font: HFONT,
+    one_line: bool,
+    /// The text's area, in pixels from the window's corner; the text is drawn pinned to its bottom.
+    area: RECT,
+    /// The text's full height when wrapped: taller than the area, its first lines are cut.
+    text_height: i32,
+}
+
+thread_local! {
+    static PAINTED: RefCell<Option<Painted>> = const { RefCell::new(None) };
+}
+
+/// The panel: a borderless, topmost, layered window that never takes focus, that clicks go through, and that isn't
+/// on the taskbar.
+pub struct Panel {
+    hwnd: HWND,
+}
+
+impl Panel {
+    pub fn new() -> Panel {
+        let class = wide("tinydictate panel");
+        // SAFETY: plain Win32 calls with valid arguments; the class name outlives the calls that read it.
+        let hwnd = unsafe {
+            let instance = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(panel_proc),
+                hInstance: instance,
+                lpszClassName: class.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                640,
+                60,
+                null_mut(),
+                null_mut(),
+                instance,
+                null(),
+            );
+            SetLayeredWindowAttributes(hwnd, 0, 225, LWA_ALPHA);
+            hwnd
+        };
+        Panel { hwnd }
+    }
+
+    /// Shows `text` in `look` at the bottom of the screen, sized to it: wrapped, or on one line whose start is cut; at
+    /// most `max_height` high, keeping the last lines.
+    pub fn show(&self, text: &str, look: &Look, one_line: bool, max_height: f64) {
+        // SAFETY: GetDpiForSystem takes nothing.
+        let scale = f64::from(unsafe { GetDpiForSystem() }) / 96.0;
+        let px = |points: f64| (points * scale).round() as i32;
+        let (width, padding) = (px(look.width), px(look.padding));
+        let inner_width = width - 2 * padding;
+        // SAFETY: the font and the device context are made, used and released here; the text buffers outlive the
+        // calls that read them.
+        unsafe {
+            let font =
+                CreateFontW(-px(look.font_size), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, wide("Segoe UI").as_ptr());
+            let dc = GetDC(self.hwnd);
+            let previous = SelectObject(dc, font);
+            let text: Vec<u16> = if one_line { fit_end(dc, text, inner_width) } else { wide(text) };
+            let mut calc = RECT { left: 0, top: 0, right: inner_width, bottom: 0 };
+            let flags = if one_line { DT_SINGLELINE } else { DT_WORDBREAK | DT_EDITCONTROL };
+            DrawTextW(dc, text.as_ptr(), -1, &mut calc, flags | DT_NOPREFIX | DT_CALCRECT);
+            SelectObject(dc, previous);
+            ReleaseDC(self.hwnd, dc);
+            let text_height = calc.bottom - calc.top;
+            let inner_height = text_height.min(px(max_height) - 2 * padding);
+            let height = inner_height + 2 * padding;
+            let area = RECT { left: padding, top: padding, right: width - padding, bottom: padding + inner_height };
+            PAINTED.with(|p| {
+                if let Some(old) = p.borrow_mut().replace(Painted { text, font, one_line, area, text_height }) {
+                    DeleteObject(old.font);
+                }
+            });
+
+            let mut work = RECT { left: 0, top: 0, right: 1280, bottom: 800 };
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, (&raw mut work).cast(), 0);
+            let x = work.left + (work.right - work.left - width) / 2;
+            let y = work.bottom - px(BOTTOM) - height;
+            let radius = 2 * px(look.corner_radius);
+            SetWindowRgn(self.hwnd, CreateRoundRectRgn(0, 0, width + 1, height + 1, radius, radius), 1);
+            SetWindowPos(self.hwnd, HWND_TOPMOST, x, y, width, height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(self.hwnd, null(), 1);
+            UpdateWindow(self.hwnd);
+        }
+    }
+
+    pub fn hide(&self) {
+        // SAFETY: the window is this panel's.
+        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+}
+
+/// The end of `text` on one line that fits `width` pixels in `dc`'s font, its start cut to "…".
+///
+/// # Safety
+/// `dc` must be a valid device context.
+unsafe fn fit_end(dc: HDC, text: &str, width: i32) -> Vec<u16> {
+    let fits = |s: &[u16]| {
+        let mut size = SIZE { cx: 0, cy: 0 };
+        // SAFETY: `s` is valid for its length, and `size` for the write.
+        unsafe { GetTextExtentPoint32W(dc, s.as_ptr(), s.len() as i32, &mut size) };
+        size.cx <= width
+    };
+    let chars: Vec<char> = text.chars().collect();
+    let line = |from: usize| -> Vec<u16> {
+        let cut: String = chars[from..].iter().collect();
+        if from == 0 { cut.encode_utf16().collect() } else { format!("…{cut}").encode_utf16().collect() }
+    };
+    // The fewest characters cut so that the rest fits.
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if fits(&line(mid)) { hi = mid } else { lo = mid + 1 }
+    }
+    line(lo).into_iter().chain(Some(0)).collect()
+}
+
+extern "system" fn panel_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => HTTRANSPARENT as LRESULT,
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_PAINT => {
+            // SAFETY: painting the window this procedure is for, between BeginPaint and EndPaint.
+            unsafe {
+                let mut ps: PAINTSTRUCT = std::mem::zeroed();
+                let dc = BeginPaint(hwnd, &mut ps);
+                let brush = CreateSolidBrush(0x0014_1414);
+                FillRect(dc, &ps.rcPaint, brush);
+                DeleteObject(brush);
+                PAINTED.with(|p| {
+                    if let Some(p) = p.borrow().as_ref() {
+                        let previous = SelectObject(dc, p.font);
+                        SetTextColor(dc, 0x00FF_FFFF);
+                        SetBkMode(dc, TRANSPARENT as i32);
+                        // Pinned to the bottom: a text taller than its area loses its first lines.
+                        let mut rect = p.area;
+                        rect.top = p.area.bottom - p.text_height;
+                        let flags = if p.one_line { DT_SINGLELINE } else { DT_WORDBREAK | DT_EDITCONTROL };
+                        DrawTextW(dc, p.text.as_ptr(), -1, &mut rect, flags | DT_NOPREFIX);
+                        SelectObject(dc, previous);
+                    }
+                });
+                EndPaint(hwnd, &ps);
+            }
+            0
+        }
+        // SAFETY: the default handling of every other message.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// Asks a yes/no question in a message box, brought to the front; returns whether `yes` was chosen (its OK button).
+pub fn ask(question: &str, detail: &str, yes: &str, no: &str) -> bool {
+    let text = wide(&format!("{question}\n\n{detail}\n\nOK: {yes}. Cancel: {no}."));
+    let caption = wide("tinydictate");
+    // SAFETY: both strings are valid and outlive the call.
+    let answer = unsafe {
+        MessageBoxW(
+            null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+        )
+    };
+    answer == IDOK
+}
+
+/// Typing the text into the focused app: through the clipboard and a Ctrl+V, then the clipboard's text is given back.
+pub mod paste {
+    use std::ptr::null_mut;
+
+    use windows_sys::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, OpenClipboard,
+        RegisterClipboardFormatW, SetClipboardData,
+    };
+    use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
+    use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT,
+    };
+
+    use super::wide;
+
+    /// The virtual key of V: the key that types V in the current layout, as Ctrl+V means.
+    const VK_V: VIRTUAL_KEY = 0x56;
+    /// A key no keyboard has: pressed before a held Alt or Win is let go, so that letting it go opens no menu.
+    const VK_NONE: VIRTUAL_KEY = 0xE8;
+
+    /// Pasting needs no permission on Windows.
+    pub fn allowed(_ask: bool) -> bool {
+        true
+    }
+
+    pub fn ask_again() {}
+
+    /// The clipboard's text before a paste, and its count of changes once the pasted text was on it: a different count
+    /// later means someone copied since, and their copy wins.
+    pub struct Before {
+        text: Option<String>,
+        change: u32,
+    }
+
+    /// Puts `text` on the clipboard, to stay.
+    pub fn copy(text: &str) {
+        set_text(text, false);
+    }
+
+    /// Pastes `text` into the focused app; returns the clipboard's text before, to be put back once the paste is done.
+    /// Only text comes back: an image or files on the clipboard are replaced by the pasted text.
+    pub fn paste(text: &str) -> Before {
+        let before = get_text();
+        set_text(text, true);
+        // SAFETY: takes nothing.
+        let change = unsafe { GetClipboardSequenceNumber() };
+        release_modifiers();
+        press(&[VK_CONTROL, VK_V]);
+        Before { text: before, change }
+    }
+
+    /// Puts back the clipboard's text from before a paste, unless someone copied something since.
+    pub fn restore(before: Before) {
+        // SAFETY: takes nothing.
+        if unsafe { GetClipboardSequenceNumber() } != before.change {
+            return;
+        }
+        if let Some(text) = before.text {
+            set_text(&text, false);
+        }
+    }
+
+    /// Presses Return in the focused app: sends what was pasted.
+    pub fn press_return() {
+        press(&[VK_RETURN]);
+    }
+
+    fn get_text() -> Option<String> {
+        // SAFETY: the clipboard is opened and closed here; the data is read while locked, up to its terminating 0.
+        unsafe {
+            if OpenClipboard(null_mut()) == 0 {
+                return None;
+            }
+            let data = GetClipboardData(u32::from(CF_UNICODETEXT));
+            let text = if data.is_null() {
+                None
+            } else {
+                let p = GlobalLock(data).cast::<u16>();
+                let text = (!p.is_null()).then(|| {
+                    let len = (0..).take_while(|&i| *p.add(i) != 0).count();
+                    String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+                });
+                GlobalUnlock(data);
+                text
+            };
+            CloseClipboard();
+            text
+        }
+    }
+
+    /// Puts `text` on the clipboard; `passing`, it is marked to stay out of the clipboard history and other apps'
+    /// records, as text that only passes through.
+    fn set_text(text: &str, passing: bool) {
+        let utf16 = wide(text);
+        // SAFETY: the clipboard is opened and closed here; each block is filled while locked and then owned by the
+        // clipboard.
+        unsafe {
+            if OpenClipboard(null_mut()) == 0 {
+                return;
+            }
+            EmptyClipboard();
+            let block = GlobalAlloc(GMEM_MOVEABLE, utf16.len() * 2);
+            if !block.is_null() {
+                let p = GlobalLock(block).cast::<u16>();
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(utf16.as_ptr(), p, utf16.len());
+                    GlobalUnlock(block);
+                    SetClipboardData(u32::from(CF_UNICODETEXT), block);
+                }
+            }
+            if passing {
+                for (name, value) in
+                    [("ExcludeClipboardContentFromMonitorProcessing", 0u32), ("CanIncludeInClipboardHistory", 0)]
+                {
+                    let format = RegisterClipboardFormatW(wide(name).as_ptr());
+                    let block = GlobalAlloc(GMEM_MOVEABLE, 4);
+                    if format != 0 && !block.is_null() {
+                        let p = GlobalLock(block).cast::<u32>();
+                        if !p.is_null() {
+                            *p = value;
+                            GlobalUnlock(block);
+                            SetClipboardData(format, block);
+                        }
+                    }
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    /// Lets go of Shift, Alt and Win if the person still holds them (the hotkey was just pressed), so that the paste
+    /// isn't Ctrl+Alt+V.
+    fn release_modifiers() {
+        let held: Vec<VIRTUAL_KEY> = [VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+            .into_iter()
+            // SAFETY: takes a key code.
+            .filter(|&k| unsafe { GetAsyncKeyState(i32::from(k)) } < 0)
+            .collect();
+        if held.is_empty() {
+            return;
+        }
+        let mut inputs = vec![key(VK_NONE, false), key(VK_NONE, true)];
+        inputs.extend(held.iter().map(|&k| key(k, true)));
+        send(&inputs);
+    }
+
+    /// Presses `keys` down in order and lets them go in reverse.
+    fn press(keys: &[VIRTUAL_KEY]) {
+        let mut inputs: Vec<INPUT> = keys.iter().map(|&k| key(k, false)).collect();
+        inputs.extend(keys.iter().rev().map(|&k| key(k, true)));
+        send(&inputs);
+    }
+
+    fn key(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: 0,
+                    dwFlags: if up { KEYEVENTF_KEYUP } else { 0 },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }
+    }
+
+    fn send(inputs: &[INPUT]) {
+        // SAFETY: `inputs` is valid for its length.
+        unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), std::mem::size_of::<INPUT>() as i32) };
+    }
+}
+
+/// The app as updates see it: one portable `.exe`, which a release carries as it is.
+pub mod app {
+    use std::fs;
+    use std::os::windows::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    use super::CREATE_NO_WINDOW;
+    use crate::log;
+
+    /// The release file with this system's app.
+    pub const ASSET: &str = "tinydictate-windows-x64.exe";
+    /// The app's name in a folder of kept versions.
+    pub const NAME: &str = "tinydictate.exe";
+
+    /// The running program.
+    pub fn running() -> Result<PathBuf, String> {
+        std::env::current_exe().map_err(|e| e.to_string())
+    }
+
+    /// The app in the downloaded `asset`: the asset itself.
+    pub fn unpack(asset: &Path, _dir: &Path) -> Result<PathBuf, String> {
+        Ok(asset.to_path_buf())
+    }
+
+    pub fn copy(from: &Path, to: &Path) -> Result<(), String> {
+        fs::copy(from, to).map(drop).map_err(|e| e.to_string())
+    }
+
+    /// Puts `app` in place of the `running` program. Windows won't overwrite a running program but lets it be
+    /// renamed: it moves aside to `.exe.old`, which the next start removes, and back if the copy fails.
+    pub fn replace(app: &Path, running: &Path) -> Result<(), String> {
+        let old = old(running);
+        let _ = fs::remove_file(&old);
+        fs::rename(running, &old).map_err(|e| e.to_string())?;
+        if let Err(e) = fs::copy(app, running) {
+            let _ = fs::rename(&old, running);
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    /// Starts `app` once this process has exited.
+    pub fn relaunch(app: &Path) {
+        let path = app.to_string_lossy().replace('\'', "''");
+        let script = format!(
+            "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process -FilePath '{path}'",
+            std::process::id()
+        );
+        let started = Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        if let Err(e) = started {
+            log::line(&format!("relaunch: {e}"));
+        }
+    }
+
+    /// Removes the program an update moved aside.
+    pub fn clean_up() {
+        if let Ok(running) = running() {
+            let _ = fs::remove_file(old(&running));
+        }
+    }
+
+    fn old(running: &Path) -> PathBuf {
+        running.with_extension("exe.old")
+    }
+}

@@ -1,9 +1,14 @@
-//! tinydictate: dictation and meeting recording in the menu bar, recognized on this Mac.
+//! tinydictate: dictation and meeting recording in the menu bar (macOS) or the tray (Windows), recognized on the
+//! computer itself.
 //!
-//! - A dictation (⌘⇧D, or ⌘⇧S as the settings say, to start and stop; Esc drops it, Return also sends) records the
-//!   microphone; its text is pasted where the cursor is.
-//! - A meeting (⌘⇧M) records the microphone ("Me") and what the Mac plays ("Them") as two tracks; at the end both
-//!   are recognized again with full context and merged into one transcript in `~/.tinydictate/meetings/<date time>/`.
+//! - A dictation (⌘⇧D, or ⌘⇧S as the settings say; Ctrl+Alt+ on Windows; Esc drops it, Return also sends) records
+//!   the microphone; its text is pasted where the cursor is.
+//! - A meeting (⌘⇧M; Ctrl+Alt+M) records the microphone ("Me") and what the computer plays ("Them") as two tracks; at
+//!   the end both are recognized again with full context and merged into one transcript in
+//!   `~/.tinydictate/meetings/<date time>/`.
+
+// A tray app on Windows: no console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod audio;
 mod files;
@@ -12,7 +17,7 @@ mod meeting;
 mod menu;
 mod model;
 mod overlay;
-mod paste;
+mod platform;
 mod recognizer;
 mod settings;
 mod transcript;
@@ -27,18 +32,17 @@ use std::time::{Duration, Instant};
 
 use global_hotkey::hotkey::{Code, HotKey};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use objc2::MainThreadMarker;
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
-use tao::platform::macos::{ActivationPolicy, EventLoopExtMacOS};
 use tray_icon::menu::MenuEvent;
 
 use audio::{Source, Timeline};
 use files::Saved;
 use meeting::{Header, LIVE, REDOING, SPEAKERS};
-use menu::{Action, MEETING_KEY, MODIFIERS, Tray, UpdatesView};
+use menu::{Action, MEETING_KEY, Tray, UpdatesView};
 use model::Model;
 use overlay::Overlay;
+use platform::{MODIFIERS, MODIFIERS_TITLE, paste};
 use recognizer::{Command, LANGUAGES, Update};
 use settings::{Settings, Shortcut};
 use transcript::Transcript;
@@ -202,7 +206,6 @@ impl Session {
 }
 
 struct App {
-    mtm: MainThreadMarker,
     proxy: EventLoopProxy<UserEvent>,
     /// The recognition models: until they are ready, nothing can be recorded.
     model: Model,
@@ -238,7 +241,8 @@ struct App {
 fn main() {
     std::panic::set_hook(Box::new(|info| log::line(&format!("panic: {info}"))));
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    event_loop.set_activation_policy(ActivationPolicy::Accessory);
+    platform::prepare(&mut event_loop);
+    platform::app::clean_up();
     let proxy = event_loop.create_proxy();
 
     let p = proxy.clone();
@@ -273,21 +277,19 @@ fn main() {
 
 impl App {
     fn new(proxy: EventLoopProxy<UserEvent>) -> App {
-        let mtm = MainThreadMarker::new().expect("on the main thread");
         let settings = Settings::load();
         let meeting_key = HotKey::new(Some(MODIFIERS), MEETING_KEY);
         let cancel_key = HotKey::new(None, Code::Escape);
         let submit_key = HotKey::new(None, Code::Enter);
         let hotkeys = GlobalHotKeyManager::new().expect("global hotkeys");
         if let Err(e) = hotkeys.register(meeting_key) {
-            log::line(&format!("hotkey ⌘⇧M: {e}"));
+            log::line(&format!("hotkey {MODIFIERS_TITLE}M: {e}"));
         }
         let dictation_key = hotkeys.register(dictation_key(settings.dictation_shortcut));
         if !paste::allowed(true) {
             log::line("no Accessibility access yet: the text will be left on the clipboard");
         }
         let mut app = App {
-            mtm,
             proxy,
             model: Model::Loading,
             hotkeys,
@@ -305,7 +307,7 @@ impl App {
             notice_showing: false,
             clipboard: None,
             recent: files::recent_dictations(RECENT),
-            overlay: Overlay::new(mtm, settings.compact),
+            overlay: Overlay::new(settings.compact),
             tray: Tray::new(&settings),
             settings,
         };
@@ -420,7 +422,7 @@ impl App {
             "tinydictate restarts in the new version."
         };
         let verb = if back { "Go back" } else { "Update" };
-        if !overlay::ask(self.mtm, &format!("{verb} to {tag}?"), detail, &format!("{verb} and restart"), "Cancel") {
+        if !platform::ask(&format!("{verb} to {tag}?"), detail, &format!("{verb} and restart"), "Cancel") {
             return;
         }
         self.update_busy = true;
@@ -518,8 +520,7 @@ impl App {
                 Some(Action::OpenFolder) => {
                     let dir = files::root();
                     let _ = std::fs::create_dir_all(&dir);
-                    // `open` returns at once; waiting for it leaves no zombie process behind.
-                    let _ = std::process::Command::new("open").arg(dir).status();
+                    platform::open_folder(&dir);
                 }
                 Some(Action::Quit) => *control_flow = ControlFlow::Exit,
                 None => {}
@@ -597,7 +598,7 @@ impl App {
                         self.settings.check_updates = false;
                         self.save_settings();
                     }
-                    update::relaunch(&bundle);
+                    platform::app::relaunch(&bundle);
                     *control_flow = ControlFlow::Exit;
                 }
                 Err(e) => {
@@ -616,10 +617,7 @@ impl App {
             }
             UserEvent::MicCheck(number) => {
                 if self.session.as_ref().is_some_and(|s| s.number == number && !s.stopping && !s.tracks[0].hearing) {
-                    self.notify(
-                        "No sound from the microphone. If tinydictate may not use it: System Settings → Privacy & \
-                         Security → Microphone.",
-                    );
+                    self.notify(&format!("No sound from the microphone. {}", platform::MIC_SILENT_HINT));
                 }
             }
             // What the panel showed before the message comes back: the live text, the warning, or nothing.
@@ -983,10 +981,7 @@ impl App {
             && !session.tracks[0].text.text().is_empty()
             && !session.tracks[1].hearing;
         if them_silent {
-            self.notify(
-                "Nothing heard from what the Mac plays. If the others are speaking, allow tinydictate in System \
-                 Settings → Privacy & Security → Screen & System Audio Recording.",
-            );
+            self.notify(&format!("Nothing heard from what the computer plays. {}", platform::SYSTEM_SILENT_HINT));
             if let Some(s) = self.session.as_mut() {
                 s.warned_them_silent = true;
             }
@@ -994,8 +989,7 @@ impl App {
         let Some(session) = self.session.as_ref().filter(|s| running(s)) else { return };
         if self.settings.ask_to_stop_when_quiet && quiet >= QUIET_FOR && Instant::now() >= session.ask_after {
             // A modal dialog: the app's events wait until it is answered; recording and saving go on meanwhile.
-            let stop = overlay::ask(
-                self.mtm,
+            let stop = platform::ask(
                 "Has the meeting ended?",
                 &format!(
                     "Nobody has said anything for {} minutes, and the meeting is still being recorded.",

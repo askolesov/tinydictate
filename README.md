@@ -1,8 +1,11 @@
 # tinydictate
 
-Dictation and meeting recording for macOS, recognized on the Mac itself: a menu bar app around
-[tinyasr](https://github.com/dkaraush/tinyasr), the on-device speech recognizer Telegram uses for
-dictation and voice-message transcription.
+Dictation and meeting recording for macOS and Windows, recognized on the computer itself: a menu bar (tray) app
+around [tinyasr](https://github.com/dkaraush/tinyasr), the on-device speech recognizer Telegram uses for dictation and
+voice-message transcription.
+
+The shortcuts below are the Mac's; on Windows ⌘⇧ is **Ctrl+Alt** (Ctrl+Alt+D, Ctrl+Alt+M: Ctrl+Shift+M is Teams'
+mute), and ⌘V is Ctrl+V.
 
 **Dictation**
 - **⌘⇧D** starts dictating; **⌘⇧D** again stops, and the text is pasted where the cursor is.
@@ -43,9 +46,13 @@ shows the percentage; if it fails, that item tries again. Later starts only load
 
 ## Install and update
 
-Download `tinydictate-mac.zip` from the [latest release](https://github.com/askolesov/tinydictate/releases/latest)
-(Apple Silicon), unzip it, move `tinydictate.app` to Applications and open it: the first time, right-click → Open
-(it is signed ad hoc, not by a known developer).
+From the [latest release](https://github.com/askolesov/tinydictate/releases/latest):
+- **macOS** (Apple Silicon): `tinydictate-mac.zip`; unzip it, move `tinydictate.app` to Applications and open it. The
+  first time, right-click → Open (it is signed ad hoc, not by a known developer).
+- **Windows** (x64): `tinydictate-windows-x64.exe`, the whole app; put it where it can stay (it replaces itself on
+  updates, so somewhere you can write, like `%LOCALAPPDATA%\Programs`) and run it. It is unsigned: SmartScreen asks
+  once, More info → Run anyway. It sits in the tray; to start it with Windows, put a shortcut to it in
+  `shell:startup`.
 
 It updates itself, as claude-mux does. **Updates** in the menu:
 - the version running, and **Check for updates now**; **Check automatically every day** (on by default) looks at
@@ -55,8 +62,8 @@ It updates itself, as claude-mux does. **Updates** in the menu:
   replaced are kept in `~/.tinydictate/versions/`, so going back to them needs no download. Going back turns the
   automatic checks off, so the version left isn't offered again unasked.
 
-Each install is checked against the release's `checksums.txt`, and the menu bar app restarts into it (not while
-recording). Each version is signed anew, so after an update Accessibility needs **Settings → Accessibility →
+Each install is checked against the release's `checksums.txt`, and the app restarts into it (not while recording).
+On macOS each version is signed anew, so after an update Accessibility needs **Settings → Accessibility →
 Request…** again, and the Microphone may ask again.
 
 ## Where things are kept
@@ -74,13 +81,14 @@ Request…** again, and the Microphone may ask again.
 Audio is written while it is spoken (a crash loses at most the last second), text as its words become final. A
 dictation or meeting under a second with no words is not kept.
 
-The log is `~/Library/Logs/tinydictate.log`. If the microphone's input turns to pure zeros mid-way
+The log is `~/Library/Logs/tinydictate.log` on macOS, `%USERPROFILE%\.tinydictate\tinydictate.log` on Windows
+(`~` is `%USERPROFILE%` there). If the microphone's input turns to pure zeros mid-way
 (AirPods drop their voice link this way when they get into a bad state; putting them back in the
 case fixes it), the app reopens it; audio lost meanwhile becomes silence, so the tracks stay in time.
 
 ## Build
 
-Needs Rust and the Xcode command line tools.
+Needs Rust; on macOS the Xcode command line tools, on Windows the MSVC build tools (and Git Bash for the scripts).
 
 ```sh
 make install   # fetches the engine, builds dist/tinydictate.app, copies it to /Applications and starts it
@@ -89,15 +97,24 @@ make run       # runs it from the repo
 cargo test
 ```
 
+On Windows: `scripts/fetch-engine.sh`, then `cargo build --release` gives `target/release/tinydictate.exe`. From a
+Mac, `cargo clippy --target x86_64-pc-windows-msvc` checks the Windows code (with `rustup target add
+x86_64-pc-windows-msvc`).
+
 `scripts/fetch-engine.sh` fetches tinyasr at a pinned commit into `vendor/`, with only this app's models, gzipped; the
 app downloads its own copy at its first start (`src/model.rs`, whose pinned commit and checksums a test compares with
 these).
 
 A build from the repo is a development build: it doesn't update itself. A release is made by pushing a tag `v1.2.3`
-(its version must be Cargo.toml's) or `v1.2.3-rc.N` for a release candidate: CI tests, builds and publishes it
-(`.github/workflows/release.yml`).
+(its version must be Cargo.toml's) or `v1.2.3-rc.N` for a release candidate: CI tests and builds both systems' apps on
+their own runners and publishes them (`.github/workflows/release.yml`).
 
 ## Permissions
+
+On Windows none: the microphone is under Settings → Privacy & security → Microphone (on by default for desktop apps),
+what the computer plays is recorded from the default output device without asking, and pasting needs nothing.
+
+On macOS:
 
 The build is signed ad hoc, so after every rebuild macOS sees a new app: an entry left by the old build in System
 Settings looks allowed but isn't, and switching it off and on doesn't help; only removing it does.
@@ -124,8 +141,8 @@ Settings looks allowed but isn't, and switching it off and on doesn't help; only
 | `src/wav.rs` | a thread per track that writes its WAV as audio comes |
 | `src/transcript.rs` | a track's words; two tracks merged into a meeting transcript |
 | `src/files.rs` | where dictations, meetings and the settings are kept |
-| `src/overlay.rs` | the panel with the text (an `NSPanel` that never takes focus), the yes/no dialog |
-| `src/paste.rs` | the paste: clipboard, ⌘V, the old clipboard back unless something was copied since; Accessibility |
+| `src/overlay.rs` | the panel with the text: what it shows, and its full and compact looks |
+| `src/platform/mac.rs`, `windows.rs` | what differs between the systems, the same calls in each: the panel window and the yes/no dialog; the paste (clipboard, ⌘V or Ctrl+V, the old clipboard back unless something was copied since; Accessibility on macOS); the hotkeys' modifiers; where the home folder and the log are; replacing the running app on an update |
 | `src/log.rs` | the log file and local time |
 
 ## License

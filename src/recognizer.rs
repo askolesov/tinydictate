@@ -41,7 +41,7 @@ pub fn load(dir: &Path) -> Result<Arc<Models>, String> {
     let para = read("tinypar.tpar")?;
     let mut models = Models::load(Files { asr: &asr, vad: &vad }).map_err(|e| format!("en-ru-uk.tzf: {e}"))?;
     models.set_para(Some(&para)).map_err(|e| format!("tinypar.tpar: {e}"))?;
-    models.set_threads(performance_cores());
+    models.set_threads(crate::platform::performance_cores());
     log::line(&format!("models loaded: {:?}", models.langs()));
     Ok(Arc::new(models))
 }
@@ -98,10 +98,4 @@ pub fn transcribe(models: &Models, audio: &[f32], langs: &[&str], mut progress: 
         progress(pass.position());
     }
     words
-}
-
-/// The number of performance cores (tinyasr runs best on the fastest cluster alone).
-fn performance_cores() -> usize {
-    let out = std::process::Command::new("sysctl").args(["-n", "hw.perflevel0.physicalcpu"]).output();
-    out.ok().and_then(|o| String::from_utf8(o.stdout).ok()).and_then(|s| s.trim().parse().ok()).unwrap_or(4)
 }

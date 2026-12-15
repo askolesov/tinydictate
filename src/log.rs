@@ -1,5 +1,5 @@
-//! A plain log file, ~/Library/Logs/tinydictate.log, to see what happened in a dictation or a meeting; and the local
-//! time the app stamps it and names its files by.
+//! A plain log file (`platform::log_path`: ~/Library/Logs/tinydictate.log on macOS) to see what happened in a dictation
+//! or a meeting; and the local time the app stamps it and names its files by.
 
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -9,7 +9,10 @@ static FILE: OnceLock<Option<Mutex<File>>> = OnceLock::new();
 
 pub fn line(msg: &str) {
     let file = FILE.get_or_init(|| {
-        let path = crate::files::home().join("Library/Logs/tinydictate.log");
+        let path = crate::platform::log_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
         OpenOptions::new().create(true).append(true).open(path).ok().map(Mutex::new)
     });
     let t = local_time();
@@ -47,21 +50,5 @@ impl LocalTime {
 }
 
 pub fn local_time() -> LocalTime {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    let secs = now.as_secs() as libc::time_t;
-    // SAFETY: localtime_r only reads `secs` and writes the struct we pass.
-    let t = unsafe {
-        let mut t: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&secs, &mut t);
-        t
-    };
-    LocalTime {
-        year: t.tm_year + 1900,
-        month: t.tm_mon as u32 + 1,
-        day: t.tm_mday as u32,
-        hour: t.tm_hour as u32,
-        minute: t.tm_min as u32,
-        second: t.tm_sec as u32,
-        ms: now.subsec_millis(),
-    }
+    crate::platform::local_time()
 }

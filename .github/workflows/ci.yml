@@ -1,4 +1,4 @@
-# Every push and pull request: formatting, lints and tests.
+# Every push and pull request: formatting, lints and tests, on macOS and on Windows.
 name: CI
 
 on:
@@ -11,7 +11,14 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - run: rustup update --no-self-update stable && rustup default stable && rustup component add rustfmt clippy

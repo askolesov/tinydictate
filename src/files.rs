@@ -43,13 +43,8 @@ impl Meeting {
     }
 }
 
-/// The person's home folder.
-pub fn home() -> PathBuf {
-    std::env::var_os("HOME").map(PathBuf::from).expect("HOME is set")
-}
-
 pub fn root() -> PathBuf {
-    home().join(".tinydictate")
+    crate::platform::home().join(".tinydictate")
 }
 
 pub fn models() -> PathBuf {

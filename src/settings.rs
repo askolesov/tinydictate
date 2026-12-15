@@ -30,11 +30,13 @@ impl Shortcut {
         }
     }
 
-    pub fn title(self) -> &'static str {
-        match self {
-            Shortcut::D => "⌘⇧D",
-            Shortcut::S => "⌘⇧S",
-        }
+    /// As the menu writes it: ⌘⇧D on macOS, Ctrl+Alt+D on Windows.
+    pub fn title(self) -> String {
+        let key = match self {
+            Shortcut::D => 'D',
+            Shortcut::S => 'S',
+        };
+        format!("{}{key}", crate::platform::MODIFIERS_TITLE)
     }
 }
 

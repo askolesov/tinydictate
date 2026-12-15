@@ -1,6 +1,6 @@
 //! The menu bar item: its icon, which says what the app is doing, and its menu.
 
-use global_hotkey::hotkey::{Code, Modifiers};
+use global_hotkey::hotkey::Code;
 use tray_icon::menu::accelerator::Accelerator;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
@@ -8,20 +8,18 @@ use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use crate::Kind;
 use crate::files::Saved;
 use crate::model::Model;
+use crate::platform::{self, MODIFIERS, MODIFIERS_TITLE};
 use crate::recognizer::LANGUAGES;
 use crate::settings::{Settings, Shortcut};
 use crate::update::{self, Channel};
 
-/// The hotkeys' modifiers, ⌘⇧.
-pub const MODIFIERS: Modifiers = Modifiers::META.union(Modifiers::SHIFT);
-/// ⌘⇧M starts and stops a meeting recording.
+/// ⌘⇧M (Ctrl+Alt+M on Windows) starts and stops a meeting recording.
 pub const MEETING_KEY: Code = Code::KeyM;
 /// How much of a past dictation its menu item shows.
 const PREVIEW_CHARS: usize = 50;
 
-/// The icon's colors: black for the menu bar to tint (a template), red while recording, amber while a meeting is
-/// transcribed again, blue while the model is downloaded or loaded.
-const IDLE: [u8; 4] = [0, 0, 0, 255];
+/// The icon's colors besides the idle one (the platform's): red while recording, amber while a meeting is transcribed
+/// again, blue while the model is downloaded or loaded.
 const RECORDING: [u8; 4] = [230, 50, 50, 255];
 const TRANSCRIBING: [u8; 4] = [235, 160, 20, 255];
 const PREPARING: [u8; 4] = [40, 120, 230, 255];
@@ -121,7 +119,10 @@ impl Tray {
         let model_item = MenuItem::new("Model", false, None);
         let settings_menu = Submenu::new("Settings", true);
         settings_menu.append(&model_item).expect("menu");
-        settings_menu.append(&access_item).expect("menu");
+        // Only macOS asks the person to let the app paste.
+        if platform::PASTE_PERMISSION {
+            settings_menu.append(&access_item).expect("menu");
+        }
         settings_menu.append(&PredefinedMenuItem::separator()).expect("menu");
         settings_menu.append(&shortcut_menu).expect("menu");
         settings_menu.append(&PredefinedMenuItem::separator()).expect("menu");
@@ -146,11 +147,11 @@ impl Tray {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
-            .with_icon_templated(icon(IDLE))
+            .with_icon(icon(platform::IDLE_ICON))
             .with_tooltip(tooltip(shortcut))
             .build()
             .expect("menu bar item");
-        Tray {
+        let tray = Tray {
             tray,
             menu,
             status_item: MenuItem::new("", false, None),
@@ -173,7 +174,9 @@ impl Tray {
             transcribing: false,
             model_ready: false,
             preparing: false,
-        }
+        };
+        tray.show_icon();
+        tray
     }
 
     /// What a click on the menu item `id` asks for.
@@ -351,20 +354,21 @@ impl Tray {
     }
 
     fn show_icon(&self) {
-        let _ = if self.running.is_some() {
-            self.tray.set_icon(Some(icon(RECORDING)))
+        let color = if self.running.is_some() {
+            RECORDING
         } else if self.transcribing {
-            self.tray.set_icon(Some(icon(TRANSCRIBING)))
+            TRANSCRIBING
         } else if self.preparing {
-            self.tray.set_icon(Some(icon(PREPARING)))
+            PREPARING
         } else {
-            self.tray.set_icon_templated(Some(icon(IDLE)))
+            return platform::set_idle_icon(&self.tray, icon(platform::IDLE_ICON));
         };
+        let _ = self.tray.set_icon(Some(icon(color)));
     }
 }
 
 fn tooltip(shortcut: Shortcut) -> String {
-    format!("tinydictate: {} dictation, ⌘⇧M meeting", shortcut.title())
+    format!("tinydictate: {} dictation, {MODIFIERS_TITLE}M meeting", shortcut.title())
 }
 
 /// What the "Updates" menu shows.

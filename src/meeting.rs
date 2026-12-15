@@ -35,8 +35,8 @@ impl Header {
     /// The transcript file: what it is, then its lines.
     pub fn markdown(&self, state: &str, body: &str) -> String {
         format!(
-            "# Meeting {}\n\n- Duration: {}\n- Languages: {}\n- Audio: me.wav (microphone), them.wav (what the Mac \
-             played)\n- Transcript: {state}\n\n{body}",
+            "# Meeting {}\n\n- Duration: {}\n- Languages: {}\n- Audio: me.wav (microphone), them.wav (what the \
+             computer played)\n- Transcript: {state}\n\n{body}",
             self.name,
             transcript::clock(self.duration.as_secs()),
             self.langs.join(", ")
