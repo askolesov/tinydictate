@@ -126,7 +126,9 @@ It updates itself, as claude-mux does. **Updates** in the menu:
   replaced are kept in `~/.tinydictate/versions/`, so going back to them needs no download. Going back turns the
   automatic checks off, so the version left isn't offered again unasked.
 
-Each install is checked against the release's `checksums.txt`, and the app restarts into it (not while recording).
+Each install is checked against the release's `checksums.txt`, and on macOS against tinydictate's certificate too:
+a download not signed by it isn't installed, so even someone who could publish a release couldn't make the app take
+theirs. The app restarts into it (not while recording).
 From 0.5.3 every version is signed by the same certificate, so macOS keeps the permissions it gave across updates;
 updating into 0.5.3 from an older version asks for them once more (Settings → Accessibility → Request…). Going back
 is offered to versions from 0.5.1 on: older ones don't wait for the version they replace to quit.

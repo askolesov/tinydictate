@@ -408,10 +408,27 @@ pub mod app {
         Ok(PathBuf::from(&path[..end + ".app".len()]))
     }
 
-    /// The app in the downloaded `asset`, unpacked into `dir`.
+    /// What a release must be: tinydictate, signed by its own certificate (this is its SHA-1). The checksum only
+    /// says a download is the file the release lists; this says who made it, so whoever could publish a release
+    /// (a stolen GitHub account) still couldn't make the app install theirs without the signing key.
+    const SIGNED_BY: &str = "=identifier \"com.askolesov.tinydictate\" and certificate leaf = H\"5b6939fb2312e0e5b3ccbc3706f693523de9a786\"";
+
+    /// The app in the downloaded `asset`, unpacked into `dir`, if it is signed by tinydictate's certificate.
     pub fn unpack(asset: &Path, dir: &Path) -> Result<PathBuf, String> {
         ditto(&["-x", "-k"], asset, dir)?;
-        Ok(dir.join(NAME))
+        let app = dir.join(NAME);
+        let checked = Command::new("/usr/bin/codesign")
+            .args(["--verify", "--strict", "--deep", "-R", SIGNED_BY])
+            .arg(&app)
+            .output()
+            .map_err(|e| format!("codesign: {e}"))?;
+        if !checked.status.success() {
+            log::line(&format!("update signature: {}", String::from_utf8_lossy(&checked.stderr).trim()));
+            return Err("this version isn't signed by tinydictate's certificate (versions before 0.5.3 aren't), so \
+                        it isn't installed"
+                .to_owned());
+        }
+        Ok(app)
     }
 
     pub fn copy(from: &Path, to: &Path) -> Result<(), String> {

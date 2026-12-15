@@ -593,7 +593,7 @@ pub mod app {
         std::env::current_exe().map_err(|e| e.to_string())
     }
 
-    /// The app in the downloaded `asset`: the asset itself.
+    /// The app in the downloaded `asset`: the asset itself (unsigned on Windows: its checksum is the check).
     pub fn unpack(asset: &Path, _dir: &Path) -> Result<PathBuf, String> {
         Ok(asset.to_path_buf())
     }
