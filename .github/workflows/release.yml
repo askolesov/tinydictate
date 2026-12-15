@@ -39,8 +39,13 @@ jobs:
       - run: rustup update --no-self-update stable && rustup default stable
       - run: scripts/fetch-engine.sh
       - run: cargo test --release --locked
-      # The signing key, in a keychain of its own that lives only for this job: every release is signed by the same
-      # certificate, so macOS keeps the permissions it gave across updates.
+      # Built (and tested) before the signing key is loaded: the build runs third-party code (crates' build scripts,
+      # the engine), which must never find the key in a keychain.
+      - name: Build
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then make app RELEASE="$GITHUB_REF_NAME" SIGN=-; else make app SIGN=-; fi
+      # The signing key, in a keychain of its own that lives only for these steps, and can't be read back out of it:
+      # every release is signed by the same certificate, so macOS keeps the permissions it gave across updates.
       - name: Signing key
         env:
           P12: ${{ secrets.MACOS_CERT_P12 }}
@@ -49,17 +54,18 @@ jobs:
           keychain="$RUNNER_TEMP/signing.keychain-db"
           key=$(uuidgen)
           security create-keychain -p "$key" "$keychain"
-          security set-keychain-settings -lut 3600 "$keychain"
+          security set-keychain-settings -lut 600 "$keychain"
           security unlock-keychain -p "$key" "$keychain"
           echo "$P12" | base64 --decode > "$RUNNER_TEMP/tinydictate.p12"
-          security import "$RUNNER_TEMP/tinydictate.p12" -k "$keychain" -P "$PASSWORD" -T /usr/bin/codesign
+          security import "$RUNNER_TEMP/tinydictate.p12" -k "$keychain" -P "$PASSWORD" -x -T /usr/bin/codesign
           rm "$RUNNER_TEMP/tinydictate.p12"
           security set-key-partition-list -S apple-tool:,apple: -s -k "$key" "$keychain" > /dev/null
           security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
-      - name: Build
+      - name: Sign and zip
         run: |
-          if [[ "$GITHUB_REF" == refs/tags/* ]]; then make zip RELEASE="$GITHUB_REF_NAME"; else make zip; fi
+          codesign --force --sign tinydictate --identifier com.askolesov.tinydictate dist/tinydictate.app
           codesign -dr - dist/tinydictate.app 2>&1 | grep -q 'certificate leaf' || { echo "not signed with the certificate"; exit 1; }
+          mkdir -p out && ditto -c -k --keepParent dist/tinydictate.app out/tinydictate-mac.zip
       - name: Drop the signing key
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true

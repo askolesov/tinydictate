@@ -65,12 +65,17 @@ pub const IDLE_ICON: [u8; 4] = [128, 128, 128, 255];
 pub const MIC_SILENT_HINT: &str = "If tinydictate may not use it: Windows Settings → Privacy & security → Microphone.";
 pub const SYSTEM_SILENT_HINT: &str =
     "If the others are speaking, the meeting may be playing on another device than the default one.";
+/// The Windows folder. The system's programs are started from it by their full path: by bare name, Windows would run
+/// a program of that name next to the app first (one dropped into Downloads, say).
+fn windows_dir() -> PathBuf {
+    std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+}
+
 /// curl, which comes with Windows 10 and later: from System32 by its full path (not whatever curl.exe sits next to the
 /// app), and without a console window flashing up.
 pub fn curl() -> Command {
     use std::os::windows::process::CommandExt;
-    let root = std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    let mut curl = Command::new(root.join(r"System32\curl.exe"));
+    let mut curl = Command::new(windows_dir().join(r"System32\curl.exe"));
     curl.creation_flags(CREATE_NO_WINDOW);
     curl
 }
@@ -141,7 +146,7 @@ pub fn performance_cores() -> usize {
 
 /// Opens a file in its app, a folder in Explorer, or a web address in the browser.
 pub fn open(target: impl AsRef<std::ffi::OsStr>) {
-    let _ = Command::new("explorer").arg(target).status();
+    let _ = Command::new(windows_dir().join("explorer.exe")).arg(target).status();
 }
 
 /// The Run entry that starts the app at login: its being there is the setting.
@@ -149,7 +154,7 @@ const RUN_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
 
 fn reg(args: &[&str]) -> std::io::Result<std::process::Output> {
     use std::os::windows::process::CommandExt;
-    Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).output()
+    Command::new(windows_dir().join(r"System32\reg.exe")).args(args).creation_flags(CREATE_NO_WINDOW).output()
 }
 
 pub fn opens_at_login() -> bool {

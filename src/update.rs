@@ -97,6 +97,14 @@ pub fn newer(a: &str, b: &str) -> bool {
     matches!((Version::parse(a), Version::parse(b)), (Some(x), Some(y)) if x > y)
 }
 
+/// The oldest version an update can go to: it waits for the version it replaces to quit (`--after`). An older one
+/// would start beside it, find the hotkeys taken, and redo the same meetings' final pass.
+const OLDEST: &str = "v0.5.1";
+
+fn can_restart_into(v: Version) -> bool {
+    Version::parse(OLDEST).is_some_and(|oldest| v >= oldest)
+}
+
 /// Lists the releases on GitHub.
 pub fn fetch() -> Result<Vec<Release>, String> {
     let out = platform::curl()
@@ -116,6 +124,7 @@ pub fn listed(all: &[Release], channel: Channel) -> Vec<String> {
         .iter()
         .filter(|r| !r.draft)
         .filter_map(|r| Some((Version::parse(&r.tag)?, r)))
+        .filter(|(v, _)| can_restart_into(*v))
         .filter(|(v, r)| channel == Channel::ReleaseCandidate || (v.rc == 0 && !r.prerelease))
         .map(|(v, r)| (v, r.tag.clone()))
         .collect();
@@ -134,6 +143,7 @@ pub fn kept() -> Vec<String> {
         .filter_map(|e| e.ok()?.file_name().into_string().ok())
         .filter(|tag| Some(tag.as_str()) != CURRENT && kept_app(tag).exists())
         .filter_map(|tag| Some((Version::parse(&tag)?, tag)))
+        .filter(|(v, _)| can_restart_into(*v))
         .collect();
     out.sort_by_key(|a| std::cmp::Reverse(a.0));
     out.into_iter().map(|(_, tag)| tag).collect()
@@ -199,7 +209,8 @@ fn keep(tag: &str, running: &Path) -> Result<(), String> {
     let dir = files::versions().join(tag);
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    app::copy(running, &dir.join(app::NAME))
+    // A copy that failed half-way would be offered to go back to and install a broken app: none is kept then.
+    app::copy(running, &dir.join(app::NAME)).inspect_err(|_| drop(fs::remove_dir_all(&dir)))
 }
 
 /// Removes the kept versions beyond the most recent `KEEP`, and the one now installed.
@@ -249,14 +260,21 @@ mod tests {
     #[test]
     fn channels_list_their_releases_newest_first() {
         let all = [
-            release("v0.3.0", false),
-            release("v0.4.0-rc.1", true),
-            release("v0.3.1", false),
+            release("v0.6.0", false),
+            release("v0.7.0-rc.1", true),
+            release("v0.6.1", false),
             release("junk", false),
-            Release { tag: "v0.5.0".into(), prerelease: false, draft: true },
+            Release { tag: "v0.8.0".into(), prerelease: false, draft: true },
         ];
-        assert_eq!(listed(&all, Channel::Stable), ["v0.3.1", "v0.3.0"]);
-        assert_eq!(listed(&all, Channel::ReleaseCandidate), ["v0.4.0-rc.1", "v0.3.1", "v0.3.0"]);
+        assert_eq!(listed(&all, Channel::Stable), ["v0.6.1", "v0.6.0"]);
+        assert_eq!(listed(&all, Channel::ReleaseCandidate), ["v0.7.0-rc.1", "v0.6.1", "v0.6.0"]);
+    }
+
+    /// Versions before 0.5.1 don't wait for the one they replace to quit: they aren't offered.
+    #[test]
+    fn versions_that_cant_restart_cleanly_are_left_out() {
+        let all = [release("v0.5.1", false), release("v0.5.0", false), release("v0.4.0", false)];
+        assert_eq!(listed(&all, Channel::Stable), ["v0.5.1"]);
     }
 
     #[test]

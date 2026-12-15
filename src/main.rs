@@ -477,6 +477,7 @@ impl App {
         });
         if let Err(e) = spawned {
             self.update_busy = false;
+            self.installing = false;
             self.notify(&format!("Can't install: {e}"));
         }
     }

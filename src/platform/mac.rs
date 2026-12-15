@@ -65,7 +65,9 @@ pub fn wait_for_exit(pid: u32, limit: std::time::Duration) {
     }
 }
 
-/// Whether no other copy of the app runs: always, as macOS opens an app only once.
+/// Whether no other copy of the app runs: taken as yes, as LaunchServices opens an app once; the copy an update
+/// starts (`open -n`) waits for the old one to quit first, and `cargo run` beside an installed copy is a developer's
+/// own doing.
 pub fn first_instance() -> bool {
     true
 }

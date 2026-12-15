@@ -112,7 +112,8 @@ shows the percentage; if it fails, that item tries again. Later starts only load
 
 From the [latest release](https://github.com/askolesov/tinydictate/releases/latest):
 - **macOS** (Apple Silicon): `tinydictate-mac.zip`; unzip it, move `tinydictate.app` to Applications and open it. The
-  first time, right-click → Open (it is signed by its own certificate, not by a developer Apple knows).
+  first time macOS refuses it (it is signed by its own certificate, not by a developer Apple knows): then System
+  Settings → Privacy & Security → **Open Anyway** (on macOS 14 and earlier, right-click → Open does it).
 - **Windows** (x64): `tinydictate-windows-x64.exe`, the whole app; put it where it can stay (it replaces itself on
   updates, so somewhere you can write, like `%LOCALAPPDATA%\Programs`) and run it. It is unsigned: SmartScreen asks
   once, More info → Run anyway. It sits in the tray; to start it with Windows, Settings → Open at login.
@@ -126,7 +127,9 @@ It updates itself, as claude-mux does. **Updates** in the menu:
   automatic checks off, so the version left isn't offered again unasked.
 
 Each install is checked against the release's `checksums.txt`, and the app restarts into it (not while recording).
-Every version is signed by the same certificate, so macOS keeps the permissions it gave across updates.
+From 0.5.3 every version is signed by the same certificate, so macOS keeps the permissions it gave across updates;
+updating into 0.5.3 from an older version asks for them once more (Settings → Accessibility → Request…). Going back
+is offered to versions from 0.5.1 on: older ones don't wait for the version they replace to quit.
 
 ## Where things are kept
 
