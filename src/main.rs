@@ -63,6 +63,8 @@ const TICK_EVERY: Duration = Duration::from_secs(1);
 const MICROPHONES_EVERY: u64 = 5;
 /// How many past meetings the menu lists.
 const RECENT_MEETINGS: usize = 5;
+/// How long a version an update started waits for the one it replaced to quit.
+const UPDATE_WAIT: Duration = Duration::from_secs(30);
 /// How often the releases are looked at, when the settings say so.
 const UPDATE_CHECK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// A microphone that has given no sound this long after the start is probably not allowed: the panel says so.
@@ -255,6 +257,13 @@ struct App {
 
 fn main() {
     std::panic::set_hook(Box::new(|info| log::line(&format!("panic: {info}"))));
+    // Started by an update (`--after <pid>`): the version it replaced quits first, and gives up the hotkeys.
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(pid) = (arg == "--after").then(|| args.next()?.parse().ok()).flatten() {
+            platform::wait_for_exit(pid, UPDATE_WAIT);
+        }
+    }
     // A second copy would find the hotkeys taken and redo the same meetings' final pass alongside the first.
     if !platform::first_instance() {
         log::line("already running");

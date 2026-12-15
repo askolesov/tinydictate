@@ -79,6 +79,20 @@ pub fn set_idle_icon(tray: &tray_icon::TrayIcon, icon: tray_icon::Icon) {
     let _ = tray.set_icon(Some(icon));
 }
 
+/// Waits until process `pid` has exited, for at most `limit`.
+pub fn wait_for_exit(pid: u32, limit: std::time::Duration) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+    // SAFETY: the handle, if opened, is waited on and closed here.
+    unsafe {
+        let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if !process.is_null() {
+            WaitForSingleObject(process, u32::try_from(limit.as_millis()).unwrap_or(u32::MAX));
+            CloseHandle(process);
+        }
+    }
+}
+
 /// Whether no other copy of the app runs (started at login and again by hand, say): a named mutex the first copy
 /// holds until it exits.
 pub fn first_instance() -> bool {
@@ -556,8 +570,8 @@ pub mod app {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use super::CREATE_NO_WINDOW;
     use crate::log;
+    use windows_sys::Win32::System::Threading::{CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS};
 
     /// The release file with this system's app.
     pub const ASSET: &str = "tinydictate-windows-x64.exe";
@@ -591,16 +605,11 @@ pub mod app {
         Ok(())
     }
 
-    /// Starts `app` once this process has exited.
+    /// Starts `app`, which waits for this process to exit (`--after`), detached from it.
     pub fn relaunch(app: &Path) {
-        let path = app.to_string_lossy().replace('\'', "''");
-        let script = format!(
-            "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process -FilePath '{path}'",
-            std::process::id()
-        );
-        let started = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .creation_flags(CREATE_NO_WINDOW)
+        let started = Command::new(app)
+            .args(["--after", &std::process::id().to_string()])
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP)
             .spawn();
         if let Err(e) = started {
             log::line(&format!("relaunch: {e}"));

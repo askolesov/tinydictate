@@ -56,6 +56,15 @@ pub fn set_idle_icon(tray: &tray_icon::TrayIcon, icon: tray_icon::Icon) {
     let _ = tray.set_icon_templated(Some(icon));
 }
 
+/// Waits until process `pid` has exited, for at most `limit`.
+pub fn wait_for_exit(pid: u32, limit: std::time::Duration) {
+    let until = std::time::Instant::now() + limit;
+    // SAFETY: signal 0 only asks whether the process exists.
+    while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 && std::time::Instant::now() < until {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
 /// Whether no other copy of the app runs: always, as macOS opens an app only once.
 pub fn first_instance() -> bool {
     true
@@ -426,11 +435,15 @@ pub mod app {
         Ok(())
     }
 
-    /// Starts `app` once this process has exited.
+    /// Starts `app`, which waits for this process to exit (`--after`). Through `open`: macOS removes every process an
+    /// app started when it quits, so a helper of this one couldn't outlive it; an app `open` starts is its own.
     pub fn relaunch(app: &Path) {
-        let script = format!("while kill -0 {} 2>/dev/null; do sleep 0.2; done; open \"$0\"", std::process::id());
-        if let Err(e) = Command::new("/bin/sh").args(["-c", &script]).arg(app).spawn() {
-            log::line(&format!("relaunch: {e}"));
+        let pid = std::process::id().to_string();
+        let opened = Command::new("/usr/bin/open").arg("-n").arg(app).args(["--args", "--after", &pid]).status();
+        match opened {
+            Ok(s) if s.success() => {}
+            Ok(s) => log::line(&format!("relaunch: open: {s}")),
+            Err(e) => log::line(&format!("relaunch: {e}")),
         }
     }
 
